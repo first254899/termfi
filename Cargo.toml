@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+lofty = "0.26.0"
+symphonia-common = "0.6.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm", "aac", "isomp4", "alac", "ogg", "vorbis", "all-meta"] }
+unicode-normalization = "0.1.26"
 crossterm = "0.29.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
@@ -20,6 +24,4 @@ windows = { version = "0.62.2", features = [
 ] }
 
 [dev-dependencies]
-lofty = "0.26.0"
 rtrb = "0.4.1"
-symphonia = { version = "0.6.1", default-features = false, features = ["wav", "pcm"] }
