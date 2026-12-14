@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-lofty = "0.26.0"
+crc32fast = "1.5.6"
+lofty = { version = "0.26.0", default-features = false }
 symphonia-common = "0.6.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "wav", "pcm", "aac", "isomp4", "alac", "ogg", "vorbis", "all-meta"] }
 unicode-normalization = "0.1.26"
@@ -17,6 +18,7 @@ walkdir = "2.5.1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
