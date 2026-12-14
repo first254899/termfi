@@ -1,0 +1,60 @@
+{
+  "description": "TermFi native Windows checks and local session notes",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B -c \"import pathlib,runpy; p=pathlib.Path.cwd(); root=next(d for d in (p,*p.parents) if (d/'.git').exists()); runpy.run_path(str(root/'tools'/'termfi.py'),run_name='__main__')\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B -c \"import pathlib,runpy; p=pathlib.Path.cwd(); root=next(d for d in (p,*p.parents) if (d/'.git').exists()); runpy.run_path(str(root/'tools'/'termfi.py'),run_name='__main__')\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B -c \"import pathlib,runpy; p=pathlib.Path.cwd(); root=next(d for d in (p,*p.parents) if (d/'.git').exists()); runpy.run_path(str(root/'tools'/'termfi.py'),run_name='__main__')\"",
+            "timeout": 255
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B -c \"import pathlib,runpy; p=pathlib.Path.cwd(); root=next(d for d in (p,*p.parents) if (d/'.git').exists()); runpy.run_path(str(root/'tools'/'termfi.py'),run_name='__main__')\"",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -B -c \"import pathlib,runpy; p=pathlib.Path.cwd(); root=next(d for d in (p,*p.parents) if (d/'.git').exists()); runpy.run_path(str(root/'tools'/'termfi.py'),run_name='__main__')\"",
+            "timeout": 1050
+          }
+        ]
+      }
+    ]
+  }
+}

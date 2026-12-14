@@ -1,0 +1,36 @@
+# Verification and release evidence
+
+Use deterministic pure Rust tests first, temp-directory SQLite integration tests second and native Windows device tests for platform promises. No internet or external test service during runs. Generate tiny synthetic PCM/metadata locally or check in short redistributable fixtures with provenance, expected PCM hashes, trim lengths and license. Mark physical-hardware tests explicitly and record a manual result.
+
+| Suite | Stimulus | Required observation |
+|---|---|---|
+| Transport | Fake sink with programmable block sizes, clock, underrun, pause, seek and loss during seek | Silence bounded to deficit, cursor excludes silence, no stale generation plays, no callback allocation (test allocator scoped to render thread) |
+| Catalog | Migration from every shipped version, abrupt kill mid-batch and after commit, disk-full injection, multi-reader with writer | foreign_key_check empty; user rows intact; FTS integrity and all old playlist references resolve |
+| Scanner | 100k paths, long UTF-16, Thai, missing metadata, locked folder, disconnected volume, case-only rename, copy, watcher overflow and cancelled full rebuild | Correct seen generation; no mass missing and no automatic ambiguous merge |
+| Search and UI | Thai combining text, short literals, malformed syntax, fuzzy limited recall, stale worker result and resize while modal open | Deterministic pages, no escaping bugs, complete short search, stable selection, terminal restored |
+| Queue/session | Duplicate entries, reorder/remove current, seeded skewed artist corpus, crash between shuffle and cursor write | Atomic queue and cycle, repeat termination, fairness bound, paused restore |
+| Codec/DSP | PCM/FLAC integer extrema, VBR MP3, ALAC/AAC MP4, ADTS, Vorbis, Opus index-only, malformed tags, joins, sweeps, silence | Expected decode/unsupported reason, correct rate/depth/channel map, finite samples, reference join length and PCM tolerances |
+| Windows output | Onboard shared + USB DAC, endpoint busy, unsupported rates, default change, unplug, suspend/resume | Correct route and state, no surprise strict fallback, recover cursor, balanced COM handles after 100 open/close cycles |
+| Distribution | Clean Windows 11 VM, no Rust/MSVC installation, standard user, offline, portable folder with spaces/Thai | Start, scan, search, play, restart, eject cleanly after exit; all app data under selected root |
+
+## Automated coverage at TF-02.2
+
+See the [Windows harness](HARNESS.md) for automatic gates and manual commands. Hardware-free Rust coverage includes reducer play/pause, seek clamps, switching and queue edits, TestBackend route snapshots, reader errors, panic cleanup, real SQLite migrations, Thai FTS5 updates, writer drain and channel disconnect, persisted shuffle slots and repeat settings, and portable CLI startup and recovery.
+
+The integration test `tests/audio_contract.rs` generates PCM WAV and ID3 data in memory. It checks malformed inputs, actual decoding and Thai extraction. Its mock sink measures thread-local heap operations while consuming a mono i16 ring and exercises wrap, overflow, silence, generations, stop and repeat policy over a fixed shuffle order. Replace reference behavior with production operations as TF-03, TF-05, TF-06 and TF-07 land. Seeded shuffle generation, real stream callbacks, endpoint timing and device shutdown remain open.
+
+Run `cargo test --locked --bin termfi native_windows_console_restoration_smoke -- --test-threads=1 --nocapture` in a native console. Require the explicit verified message. Headless runners can return early. This checks drop, injected error, caught panic and partial setup with original and echo-disabled modes. It needs no audio device.
+
+Physical audio is required for the Windows output row above, real shared/exclusive playback, unplug and recovery, audible joins, device latency, DAC capture and the playback portions of performance and distribution checks. Keep those results separate from compilation and synthetic tests.
+
+## Repeatable performance run
+
+Generate 100,000 track rows with fixed seed, 8k artists, 12k albums, duplicate names, Thai and Latin text, plus representative real encoded files on local SSD. Measure DB-only benchmarks separately from actual filesystem walks over 100k files. Record dataset generator revision, SQLite page counts, WAL, OS build/power mode, actual CPU, 8 GB RAM, terminal size/font, build hash, driver/endpoint and rate. Run release build outside debugger. Use QueryPerformanceCounter/Instant spans on control/UI and sample process counters from a separate observer.
+
+1. Launch 30 times with populated index. Measure process creation to first usable populated library and response to injected navigation. Report median/p95 warm (target p95 <500 ms), first cold boot separately. A skeleton is not a populated library.
+2. Replay 200 queries across common, rare, mixed-script and Thai trigram inputs. Measure final keystroke through first painted result including debounce, p50/p95 (typical p95 <100 ms). Report cold, short substring and deep fuzzy separately. Check results against an exhaustive small oracle.
+3. Play 44.1 kHz stereo FLAC for 30 min, measure resident working set and private bytes every second after 60 s warmup. Target steady p95 working set <50 MB, median CPU <2% of total machine as an initial low-CPU target. Break out idle, active resampling, artwork import, exclusive and analyzer. Never force working-set trimming to meet a target.
+4. During playback import 100k files, type/scroll at 10 events/s, update playlists and disconnect an unrelated root. Measure input-to-paint p95 <100 ms and maximum, render underruns (target zero in normal local playback), ring low-water, DB batch latency and queue high-water. Artificially stall a decoder separately to verify detection. Compare heard output to renderer counters where hardware permits.
+5. Run two separated baseline sessions, retain raw samples, percentiles, peak RSS, scans/s and cold-cache results. Investigate misses with Windows Performance Recorder CPU/disk traces; tune one buffer, cache or worker count at a time. Report any missed target with measured impact and owner before release.
+
+Exclusive sample-equality qualification follows [WASAPI_BACKEND](WASAPI_BACKEND.md). Interactive mock tests cannot establish terminal font shaping, USB driver timing, audible joins or exact DAC output. Record those as hardware/Terminal gates with evidence or clearly restricted capability labels.

@@ -1,0 +1,18 @@
+# TermFi
+
+TermFi is an offline terminal music player in development for Windows 11 x64. In Library, press `a` to add an absolute local folder, `r` to rescan or `c` to cancel. TermFi indexes tags and stream properties in SQLite. Track browsing still uses mock data. Live search and audio playback are planned. See [current progress](docs/PROGRESS.md) and the [Windows coding harness](docs/HARNESS.md).
+
+After a rescan, close TermFi and run `termfi --relink` (add `--portable` for portable catalogs) to [review possible matches](docs/LIBRARY_INDEXER.md#tf-034-identity-reconciliation). Confirm only when the two paths represent the same track. Confirmation merges catalog references and leaves the files untouched.
+
+## Start here
+
+Read the [product specification](docs/SPECIFICATION.md), [architecture](docs/ARCHITECTURE.md) and [engineering decisions](docs/DECISIONS.md). Use the [phase gates](docs/ROADMAP.md), [implementation tasks](docs/TASKS.md) and [agent instructions](AGENTS.md) to implement one verifiable change at a time.
+
+| Work area | Contracts |
+|---|---|
+| Library | [Database and migration SQL](docs/DATABASE.md), [indexer](docs/LIBRARY_INDEXER.md), [search](docs/SEARCH_ENGINE.md) |
+| Interaction | [Screen designs](docs/UI_DESIGN.md), [events and persistence](docs/STATE_MANAGEMENT.md) |
+| Sound | [Playback](docs/AUDIO_ENGINE.md), [WASAPI](docs/WASAPI_BACKEND.md), [DSP](docs/DSP.md) |
+| Qualification | [Dependencies](docs/DEPENDENCIES.md), [tests and benchmarks](docs/TESTING.md) |
+
+The planned distribution is a native executable launched from Windows Terminal. By default data lives under `%LOCALAPPDATA%\TermFi`. Launching with `--portable` selects a writable data folder beside the executable. Playback, indexing and search require only local resources.
