@@ -58,6 +58,12 @@ scan(root, mode)
 
 Manual rescan uses fast comparison. Full rebuild bypasses it. A tag failure marks the location seen, retains prior good fields, records a per-file issue and continues. For an unreadable subtree suppress the entire root sweep. On restart mark running scans partial and schedule reconciliation. Before reporting complete, drain dirty watcher hints or schedule a successor. Late batches carry root/generation and are rejected after cancellation. A watcher never directly deletes rows. Debounce hints 500 ms, stat after settling, coalesce paired renames where possible; on overflow/errors or watch reinstallation schedule a root pass. Recheck available roots at startup, manual refresh and every 15 minutes. Expose discovered/unchanged/updated/error counts plus current root and elapsed time; total stays unknown while walking.
 
+## TF-03.5 monitor and rebuild
+
+The interactive worker watches verified directories recursively. A shared atomic flag coalesces changes across all roots because move reconciliation uses all destinations. After 500 ms of quiet or two seconds of continuous hints, the coordinator requests an incremental pass. Rescan signals and errors invalidate the watcher. The coordinator reinstalls watches before enumeration and checks roots every 15 minutes. Catalog-containing roots and the artwork cache use periodic fallback. Noninteractive launches run one pass and exit.
+
+In Library, confirm `R` with `rebuild` to bypass unchanged-file checks and reconstruct both FTS indexes after a clean pass. Confirm `D` with `detach` to remove the selected stable root ID from monitoring. Adding the same path reattaches only if the directory and volume identity match. Schema v1 has no scan mode column, so startup conservatively rereads all available media after an interrupted running pass.
+
 ## TF-03.4 identity reconciliation
 
 The coordinator stages unmatched paths from all roots in the scan request before publishing any of them. A new root request scans that root alone. SHA-256 uses Windows CNG with a 256 KiB buffer and a cancellation check before each read. Each root pass can backfill up to 64 missing fingerprints on unchanged files.

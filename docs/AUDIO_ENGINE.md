@@ -1,5 +1,9 @@
 # Transport and PCM delivery
 
+TF-05.1 decodes a selected stream on the file-owning worker. The producer reuses a byte buffer and copies at most 1,024 interleaved source frames per block. Each block carries its source-frame position, rate, channel layout, native sample storage and integer valid bits when known. On Windows x64 the PCM bytes are little-endian. A format change or decoder error stops the stream. Probe reads are bounded independently of normal decode reads.
+
+Use `termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]` for a read-only decode and PCM checksum through the executable. WAV PCM seeks to a preceding packet then discards to the requested source frame. Compressed formats reopen and decode from the beginning so the suffix retains decoder state. This seek is linear in source time. A failed seek leaves the active decoder and its pending samples intact. The diagnostic opens neither an audio endpoint nor a catalog.
+
 Audio control owns one stream generation and desired transport state. A decode worker owns the file, packet reader, decoder, trim offsets, converters and DSP plan. Decoding and DSP are separate stages on the same worker to avoid an extra copy and queue. Control receives a resolved path and track/queue entry ID before opening media. Device negotiation and construction occur off the UI. A backend owns its stream and consumer until stop has quiesced rendering.
 
 ```rust

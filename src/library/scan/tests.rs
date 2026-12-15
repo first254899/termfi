@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::Catalog;
+use crate::library::{Effect, reconcile, watch::Monitor};
 use std::sync::atomic::AtomicUsize;
 
 // One black grayscale pixel, independently hashed with Python hashlib.
@@ -471,6 +472,171 @@ impl Fixture {
 }
 
 #[test]
+fn detach_rejects_reused_path_and_reattaches_original_with_history() {
+    let f = Fixture::new();
+    fs::write(
+        f.root.path.join("a.wav"),
+        include_bytes!("../../../tests/fixtures/wav-bare.bin"),
+    )
+    .unwrap();
+    f.scanner().run(&f.root).unwrap();
+    let track = track_at(&f, &f.root, "a.wav");
+    add_user_refs(&f, track);
+    reconcile(&f.scanner(), Effect::Detach(f.root.id), None).unwrap();
+    assert!(roots(&f.db).unwrap().is_empty());
+    let old = f.temp.0.join("old");
+    fs::rename(&f.root.path, &old).unwrap();
+    fs::create_dir(&f.root.path).unwrap();
+    assert!(add(&f.writer, &f.db, f.root.path.clone()).is_err());
+    assert_refs(&f, track);
+    fs::rename(&f.root.path, f.temp.0.join("other")).unwrap();
+    fs::rename(old, &f.root.path).unwrap();
+    let readded = add(&f.writer, &f.db, f.root.path.clone()).unwrap();
+    assert_eq!(readded.id, f.root.id);
+    assert!(f.scanner().run(&readded).unwrap().0);
+    assert_eq!(track_at(&f, &readded, "a.wav"), track);
+    assert_refs(&f, track);
+}
+
+#[test]
+fn rebuild_bypasses_stat_repairs_search_and_preserves_references() {
+    let f = Fixture::new();
+    let path = f.root.path.join("song.mp3");
+    fs::write(&path, id3(&[])).unwrap();
+    f.scanner().run(&f.root).unwrap();
+    let track = track_at(&f, &f.root, "song.mp3");
+    add_user_refs(&f, track);
+    write(&f.writer, move |tx| {
+        tx.execute(
+            "UPDATE tracks SET title='stale', title_key='stale' WHERE id=?",
+            [track],
+        )?;
+        tx.execute(
+            "UPDATE search_docs SET body='stale' WHERE track_id=?",
+            [track],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().1.contains("1 same"));
+    assert_eq!(
+        f.count("SELECT count(*) FROM tracks WHERE title='stale'"),
+        1
+    );
+    assert!(
+        reconcile(&f.scanner(), Effect::Rebuild, None)
+            .unwrap()
+            .contains("Rebuilt")
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM tracks WHERE title='Orbit'"),
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM tokens WHERE tokens MATCH 'orbit'"),
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM substrings WHERE substrings MATCH 'rbi'"),
+        1
+    );
+    assert_eq!(track_at(&f, &f.root, "song.mp3"), track);
+    assert_refs(&f, track);
+}
+
+#[test]
+fn cancelled_rebuild_does_not_sweep_missing_rows() {
+    let f = Fixture::new();
+    let file = f.root.path.join("a.wav");
+    fs::write(&file, b"fixture").unwrap();
+    f.scanner().run(&f.root).unwrap();
+    let track = track_at(&f, &f.root, "a.wav");
+    add_user_refs(&f, track);
+    fs::rename(file, f.temp.0.join("outside.wav")).unwrap();
+    let scanner = f.scanner();
+    let cancel = scanner.cancel.clone();
+    let scanner = Scanner {
+        progress: &|_| cancel.store(true, Ordering::Release),
+        ..scanner
+    };
+    assert_eq!(
+        reconcile(&scanner, Effect::Rebuild, None).unwrap(),
+        "Scan cancelled"
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM locations WHERE state='present'"),
+        1
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM scans WHERE state='cancelled'"),
+        1
+    );
+    assert_refs(&f, track);
+}
+
+#[test]
+fn overlapping_portable_data_falls_back_and_detach_reconciles_survivors() {
+    let f = Fixture::new();
+    let data = f.root.path.join("portable");
+    fs::create_dir(&data).unwrap();
+    let mut monitor = Monitor::new();
+    assert!(!monitor.sync(std::slice::from_ref(&f.root), &data));
+    let sibling = f.temp.0.join("other");
+    fs::create_dir(&sibling).unwrap();
+    let other = add(&f.writer, &f.db, sibling).unwrap();
+    assert!(monitor.sync(&roots(&f.db).unwrap(), &f.temp.0));
+    fs::write(f.root.path.join("a.wav"), b"fixture").unwrap();
+    reconcile(&f.scanner(), Effect::Detach(other.id), Some(&mut monitor)).unwrap();
+    assert_eq!(
+        f.count("SELECT count(*) FROM locations WHERE state='present'"),
+        1
+    );
+}
+
+#[test]
+fn watch_excludes_art_and_its_subdirectories_with_periodic_fallback() {
+    let f = Fixture::new();
+    let art = f.temp.0.join("art");
+    let nested = art.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    for path in [art, nested] {
+        let root = add(&f.writer, &f.db, path).unwrap();
+        let mut monitor = Monitor::new();
+        let status = reconcile(&f.scanner(), Effect::StartScan(None), Some(&mut monitor)).unwrap();
+        assert!(
+            status.contains("Watch unavailable, periodic scan active"),
+            "{status}"
+        );
+        let now = Instant::now();
+        assert!(!monitor.due(now));
+        assert!(monitor.due(now + Duration::from_secs(15 * 60)));
+        detach(&f.writer, root.id).unwrap();
+    }
+}
+
+#[test]
+fn native_watcher_reconciles_new_file_in_owned_temp_root() {
+    let f = Fixture::new();
+    let mut monitor = Monitor::new();
+    assert!(monitor.sync(std::slice::from_ref(&f.root), &f.temp.0));
+    fs::write(
+        f.root.path.join("new.wav"),
+        include_bytes!("../../../tests/fixtures/wav-bare.bin"),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !monitor.due(Instant::now()) {
+        assert!(Instant::now() < deadline, "no native notification");
+        std::thread::yield_now();
+    }
+    reconcile(&f.scanner(), Effect::StartScan(None), Some(&mut monitor)).unwrap();
+    assert_eq!(
+        f.count("SELECT count(*) FROM locations WHERE state='present'"),
+        1
+    );
+}
+
+#[test]
 fn nested_unicode_batches_stat_changes_and_overlap() {
     let f = Fixture::new();
     let child = f.root.path.join("ไทย");
@@ -571,6 +737,7 @@ fn denied_subtree_cancel_before_sweep_and_late_batch_preserve_history() {
     let late = Pass {
         root: f.root.id,
         generation: 3,
+        rebuild: false,
     };
     assert!(write(&f.writer, move |tx| late.batch(tx, vec![])).is_err());
     assert!(f.scanner().run(&f.root).unwrap().0);
@@ -1016,7 +1183,7 @@ fn edited_move_takes_priority_over_copy_in_earlier_root() {
     let renamed = other.join("edited.wav");
     fs::rename(old, &renamed).unwrap();
     fs::write(renamed, b"edited fixture").unwrap();
-    crate::library::reconcile(&f.scanner(), &f.db, None).unwrap();
+    reconcile(&f.scanner(), Effect::StartScan(None), None).unwrap();
     assert_eq!(track_at(&f, &dest, "edited.wav"), track);
     assert_ne!(track_at(&f, &f.root, "copy.wav"), track);
     assert_refs(&f, track);
@@ -1036,7 +1203,7 @@ fn duplicate_destinations_across_roots_are_ambiguous() {
     fs::copy(&old, other.join("new.wav")).unwrap();
     fs::copy(&old, f.root.path.join("ใหม่.wav")).unwrap();
     fs::rename(old, f.temp.0.join("outside")).unwrap();
-    crate::library::reconcile(&f.scanner(), &f.db, None).unwrap();
+    reconcile(&f.scanner(), Effect::StartScan(None), None).unwrap();
     assert_eq!(f.count("SELECT count(*) FROM tracks"), 3);
     assert_refs(&f, track);
 }

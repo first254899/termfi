@@ -189,7 +189,30 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
     let max_w = inner.width as usize;
     let max_rows = inner.height as usize;
 
+    let live_search = state.live_browse && current.route == Route::Search;
     match &current.view_state {
+        ViewState::Loading { .. } | ViewState::Error { .. } | ViewState::Empty { .. }
+            if live_search =>
+        {
+            let status = match &current.view_state {
+                ViewState::Loading { message } => message.as_str(),
+                ViewState::Error { reason, .. } => reason.as_str(),
+                ViewState::Empty { .. } if state.search_query.trim().is_empty() => {
+                    "Type a query to search the catalog"
+                }
+                ViewState::Empty { .. } if matches!(state.catalog_view(), Some(crate::db::browse::View::Search(q)) if q.fuzzy_scope() == Some(false)) => {
+                    "No candidates matched. F3: search all tracks"
+                }
+                _ => "No matches",
+            };
+            let lines = [
+                search_header(state),
+                super::layout::sanitize_terminal_text(status),
+            ]
+            .map(|line| Line::from(truncate_to_width(&line, max_w)));
+            frame.render_widget(Paragraph::new(lines.to_vec()), inner);
+            return;
+        }
         ViewState::Loading { message } => {
             let lines = vec![
                 Line::from(Span::styled(
@@ -278,12 +301,60 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn search_header(state: &AppState) -> String {
+    let cursor = if state.search_editing { "_" } else { "" };
+    let query = super::layout::sanitize_terminal_text(&state.search_query);
+    let mode = match state.catalog_view() {
+        Some(crate::db::browse::View::Search(q)) => match q.fuzzy_scope() {
+            Some(false) => "Fuzzy · candidate-limited",
+            Some(true) => "Fuzzy · all tracks",
+            None => state.search_mode.label(),
+        },
+        _ => state.search_mode.label(),
+    };
+    format!("{mode}   Find: {query}{cursor}")
+}
+
 fn build_route_rows(
     state: &AppState,
     max_w: usize,
 ) -> (Option<String>, Vec<String>, Option<String>) {
     let wide_cols = max_w >= 46;
     let current = state.current_frame();
+
+    if let Some(view) = state.catalog_view() {
+        let rows = state.catalog_pages.as_ref().map_or_else(Vec::new, |pages| {
+            pages
+                .current
+                .rows
+                .iter()
+                .map(|row| super::layout::sanitize_terminal_text(&row.label))
+                .collect()
+        });
+        let footer = match view {
+            crate::db::browse::View::Search(q) if q.fuzzy_scope() == Some(false) => {
+                "[/] Edit   F2: mode   F3: search all tracks"
+            }
+            crate::db::browse::View::Search(q) if q.fuzzy_scope() == Some(true) => {
+                "[/] Edit   F2: mode   F3: return to candidates"
+            }
+            crate::db::browse::View::Search(_) => "[/] Edit   F2: mode   PgUp/PgDn: browse",
+            crate::db::browse::View::Tracks(crate::db::browse::Filter::Album(_), _) => {
+                "Disc/track order"
+            }
+            crate::db::browse::View::Tracks(..) => "[s] Sort   PgUp/PgDn: browse",
+            _ => "Enter: open   PgUp/PgDn: browse",
+        };
+        return (
+            Some(if current.route == Route::Search {
+                search_header(state)
+            } else {
+                current.route.title().into()
+            }),
+            rows,
+            Some(footer.into()),
+        );
+    }
 
     match (current.route, &current.context) {
         (Route::Library, _) => {
@@ -304,7 +375,7 @@ fn build_route_rows(
                     }
                 })
                 .collect();
-            let ftr = "[a] Add root     [r] Scan all    [c] Cancel".to_string();
+            let ftr = "[a] Add  [r] Scan  [c] Cancel  [R] Rebuild  [D] Detach".to_string();
             (Some(hdr), rows, Some(ftr))
         }
         (Route::Tracks, ctx) => {

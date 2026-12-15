@@ -4,6 +4,7 @@ mod db;
 mod library;
 mod ui;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -20,6 +21,11 @@ use db::writer::CatalogWriter;
 enum StartupCommand {
     Run(DataDirMode),
     Relink(DataDirMode),
+    Decode {
+        path: PathBuf,
+        seek_frame: Option<u64>,
+        track_id: Option<u32>,
+    },
     Restore {
         mode: DataDirMode,
         backup_path: PathBuf,
@@ -42,6 +48,7 @@ enum StartupError {
     DataDir(DataDirError),
     Catalog(CatalogError),
     Terminal(io::Error),
+    Decode(io::Error),
 }
 
 impl fmt::Display for StartupError {
@@ -51,13 +58,13 @@ impl fmt::Display for StartupError {
                 f,
                 "unrecognized argument '{arg}'. Usage: termfi [--portable] [--restore <backup> [--confirm-replace]] [--help]"
             ),
-            Self::MissingArgumentValue(flag) => write!(
-                f,
-                "missing path argument after '{flag}'. Usage: termfi [--portable] --restore <backup> [--confirm-replace]"
-            ),
+            Self::MissingArgumentValue(flag) => {
+                write!(f, "missing argument after '{flag}'. See termfi --help")
+            }
             Self::DataDir(err) => write!(f, "{err}"),
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Terminal(err) => write!(f, "terminal shell error: {err}"),
+            Self::Decode(err) => write!(f, "decode error: {err}"),
         }
     }
 }
@@ -65,18 +72,58 @@ impl fmt::Display for StartupError {
 fn parse_args<I, S>(args: I) -> Result<StartupCommand, StartupError>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
     let mut mode = DataDirMode::Default;
     let mut restore_backup: Option<PathBuf> = None;
     let mut confirm_replace = false;
     let mut relink = false;
+    let mut decode_path = None;
+    let mut seek_frame = None;
+    let mut track_id = None;
     let mut iter = args.into_iter();
 
     while let Some(arg) = iter.next() {
-        match arg.as_ref() {
+        match arg.as_ref().to_str().unwrap_or("") {
             "--portable" => mode = DataDirMode::Portable,
             "--relink" => relink = true,
+            "--decode-check" => {
+                let path = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--decode-check"))?;
+                decode_path = Some(PathBuf::from(path.as_ref()));
+            }
+            "--seek-frame" => {
+                let frame = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--seek-frame"))?;
+                seek_frame = Some(
+                    frame
+                        .as_ref()
+                        .to_str()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| {
+                            StartupError::UnknownArgument(
+                                "--seek-frame needs a nonnegative integer".into(),
+                            )
+                        })?,
+                );
+            }
+            "--track-id" => {
+                let id = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--track-id"))?;
+                track_id = Some(
+                    id.as_ref()
+                        .to_str()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| {
+                            StartupError::UnknownArgument(
+                                "--track-id needs a nonnegative integer".into(),
+                            )
+                        })?,
+                );
+            }
             "--restore" => {
                 let path_arg = iter
                     .next()
@@ -89,6 +136,23 @@ where
         }
     }
 
+    if let Some(path) = decode_path {
+        if mode != DataDirMode::Default || restore_backup.is_some() || confirm_replace || relink {
+            return Err(StartupError::UnknownArgument(
+                "--decode-check with catalog options".into(),
+            ));
+        }
+        return Ok(StartupCommand::Decode {
+            path,
+            seek_frame,
+            track_id,
+        });
+    }
+    if seek_frame.is_some() || track_id.is_some() {
+        return Err(StartupError::UnknownArgument(
+            "--seek-frame and --track-id require --decode-check".into(),
+        ));
+    }
     if relink {
         if restore_backup.is_some() || confirm_replace {
             return Err(StartupError::UnknownArgument(
@@ -135,13 +199,27 @@ fn prompt_restore_confirmation(
 fn run<I, S>(args: I) -> Result<Option<StartupSession>, StartupError>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: AsRef<OsStr>,
 {
     match parse_args(args)? {
         StartupCommand::Help => {
             println!("TermFi — offline terminal music player for Windows 11 x64");
             println!(
                 "Usage: termfi [--portable] [--relink | --restore <backup> [--confirm-replace]] [--help]"
+            );
+            println!(
+                "       termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]"
+            );
+            Ok(None)
+        }
+        StartupCommand::Decode {
+            path,
+            seek_frame,
+            track_id,
+        } => {
+            println!(
+                "{}",
+                audio::decode_check(path, seek_frame, track_id).map_err(StartupError::Decode)?
             );
             Ok(None)
         }
@@ -205,7 +283,7 @@ where
 }
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1)) {
+    match run(std::env::args_os().skip(1)) {
         Ok(Some(session)) => {
             if !ui::is_interactive_terminal() {
                 let paths = session.owner.paths();

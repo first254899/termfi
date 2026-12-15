@@ -228,7 +228,7 @@ fn run_app_loop<B: Backend, E: EventSource>(
 where
     B::Error: std::fmt::Display,
 {
-    drive(terminal, events, state, shutdown, effects, None)
+    drive(terminal, events, state, shutdown, effects, (None, None))
 }
 
 fn drive<B, E>(
@@ -237,7 +237,7 @@ fn drive<B, E>(
     state: &mut AppState,
     shutdown: &AtomicBool,
     collected_effects: &mut Vec<Effect>,
-    library: Option<&crate::library::Library>,
+    workers: (Option<&crate::library::Library>, Option<&BrowseClient>),
 ) -> io::Result<()>
 where
     B: Backend,
@@ -254,8 +254,11 @@ where
     );
 
     while !state.should_quit && !shutdown.load(Ordering::Relaxed) {
-        if let Some(worker) = library {
+        if let Some(worker) = workers.0 {
             worker.poll(state, collected_effects);
+        }
+        if let Some(worker) = workers.1 {
+            worker.poll(state);
         }
         if state.dirty {
             terminal
@@ -264,7 +267,7 @@ where
             state.dirty = false;
         }
 
-        let timeout = if state.scan_active {
+        let timeout = if state.scan_active || state.catalog_pending.is_some() {
             ACTIVE_POLL_TIMEOUT
         } else {
             IDLE_POLL_TIMEOUT
@@ -292,23 +295,134 @@ pub fn run_interactive_shell(
     data_root_display: String,
     mouse_enabled: bool,
     library: &crate::library::Library,
+    path: &std::path::Path,
 ) -> io::Result<()> {
-    let mut guard = TerminalGuard::enter(mouse_enabled)?;
     let mut events = CrosstermEventSource;
     let mut state = AppState::new_mock(data_root_display, mouse_enabled);
     state.roots.clear();
+    state.live_browse = true;
+    state.search_mode = crate::app::events::SearchMode::Exact;
     state.scan_active = true;
     let shutdown = AtomicBool::new(false);
     let mut effects = Vec::new();
 
-    drive(
-        guard.terminal_mut(),
-        &mut events,
-        &mut state,
-        &shutdown,
-        &mut effects,
-        Some(library),
-    )
+    std::thread::scope(|scope| {
+        use std::sync::mpsc;
+        let (send, receive) = mpsc::sync_channel::<BrowseRequest>(1);
+        let (publish, replies) = mpsc::sync_channel(1);
+        let latest = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let requested = latest.clone();
+        let revision = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let observed = revision.clone();
+        scope.spawn(move || {
+            let mut reader = crate::db::Catalog::open_reader(path);
+            loop {
+                let message = receive.recv_timeout(std::time::Duration::from_millis(100));
+                if let Ok(db) = &reader {
+                    observe_catalog_revision(db, &observed);
+                }
+                let (id, view, seek) = match message {
+                    Ok(request) => request,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if requested.load(Ordering::Acquire) != id {
+                    continue;
+                }
+                let result = match &mut reader {
+                    Ok(db) => {
+                        let generation = requested.clone();
+                        let result = db
+                            .progress_handler(
+                                1000,
+                                Some(move || generation.load(Ordering::Acquire) != id),
+                            )
+                            .and_then(|()| crate::db::browse::pages(db, &view, &seek));
+                        let cleared = db.progress_handler(0, None::<fn() -> bool>);
+                        observe_catalog_revision(db, &observed);
+                        result
+                            .and_then(|pages| cleared.map(|()| pages))
+                            .map_err(|error| error.to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                if requested.load(Ordering::Acquire) != id {
+                    continue;
+                }
+                if publish.send((id, result)).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker = BrowseClient {
+            send,
+            replies,
+            latest,
+            revision,
+            last_revision: std::cell::Cell::new(0),
+        };
+        let mut guard = TerminalGuard::enter(mouse_enabled)?;
+        drive(
+            guard.terminal_mut(),
+            &mut events,
+            &mut state,
+            &shutdown,
+            &mut effects,
+            (Some(library), Some(&worker)),
+        )
+    })
+}
+
+type BrowseRequest = (u64, crate::db::browse::View, crate::db::browse::Seek);
+type BrowseReply = (u64, Result<crate::db::browse::Pages, String>);
+
+struct BrowseClient {
+    send: std::sync::mpsc::SyncSender<BrowseRequest>,
+    replies: std::sync::mpsc::Receiver<BrowseReply>,
+    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    revision: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    last_revision: std::cell::Cell<i64>,
+}
+
+fn observe_catalog_revision(db: &rusqlite::Connection, observed: &std::sync::atomic::AtomicI64) {
+    if let Ok(version) = db.pragma_query_value(None, "data_version", |row| row.get(0)) {
+        observed.store(version, Ordering::Release);
+    }
+}
+
+impl Drop for BrowseClient {
+    fn drop(&mut self) {
+        self.latest.store(0, Ordering::Release);
+    }
+}
+
+impl BrowseClient {
+    fn poll(&self, state: &mut AppState) {
+        use std::sync::mpsc::TrySendError;
+        let revision = self.revision.load(Ordering::Acquire);
+        let previous = self.last_revision.replace(revision);
+        if previous != 0 && previous != revision {
+            state.refresh_catalog();
+        }
+        self.latest
+            .store(state.catalog_pending.unwrap_or(0), Ordering::Release);
+        if let Ok((id, result)) = self.replies.try_recv() {
+            state.finish_catalog(id, result);
+        }
+        if state
+            .catalog_not_before
+            .is_none_or(|at| std::time::Instant::now() >= at)
+            && let Some(request) = state.catalog_request.take()
+        {
+            match self.send.try_send(request) {
+                Ok(()) => {}
+                Err(TrySendError::Full(request)) => state.catalog_request = Some(request),
+                Err(TrySendError::Disconnected((id, _, _))) => {
+                    state.finish_catalog(id, Err("Catalog reader stopped".into()));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +438,221 @@ mod tests {
     use ratatui::buffer::Buffer;
 
     use crate::app::events::{FocusPane, Route, ViewState};
+
+    #[test]
+    fn fuzzy_screen_offers_explicit_deep_search_and_cancels_it_on_edit() {
+        use crate::app::events::{Action, SearchMode};
+        use crate::db::browse::{View, pages};
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/0001.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO tracks(id,title,title_key) VALUES(1,'Orbit','orbit');
+                          INSERT INTO search_docs VALUES(1,'orbit');",
+        )
+        .unwrap();
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.search_mode = SearchMode::Exact;
+        let mut effects = Vec::new();
+        for action in [
+            Action::OpenSearch,
+            Action::CycleSearchMode,
+            Action::CycleSearchMode,
+            Action::Paste("oribt".into()),
+        ] {
+            reduce(&mut app, AppEvent::Input(action), &mut effects);
+        }
+        let (id, view, seek) = app.catalog_request.take().unwrap();
+        app.finish_catalog(id, Ok(pages(&mut db, &view, &seek).unwrap()));
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        let text = buffer_to_text(terminal.backend().buffer());
+        assert!(text.contains("candidate-limited") && text.contains("F3: search all tracks"));
+        let f3 =
+            || translate_event(press(KeyCode::F(3)), Route::Search, true, false, false).unwrap();
+        reduce(&mut app, f3(), &mut effects);
+        let (deep, view, seek) = app.catalog_request.take().unwrap();
+        assert!(matches!(view,View::Search(ref q) if q.fuzzy_scope() == Some(true)));
+        let result = pages(&mut db, &view, &seek).unwrap();
+        app.finish_catalog(deep, Ok(result.clone()));
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        let text = buffer_to_text(terminal.backend().buffer());
+        assert!(text.contains("all tracks") && text.contains("Orbit"));
+        reduce(&mut app, AppEvent::Input(Action::Backspace), &mut effects);
+        app.finish_catalog(deep, Ok(result));
+        assert!(app.catalog_pages.is_none());
+        assert!(
+            matches!(app.catalog_view(),Some(View::Search(q)) if q.fuzzy_scope() == Some(false))
+        );
+    }
+
+    #[test]
+    fn live_search_replaces_old_requests_on_edit_clear_and_revision() {
+        use crate::app::events::{Action, SearchMode};
+        use crate::db::browse::pages;
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/0001.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO tracks(id,title,title_key) VALUES(1,'อยู่กลางใจ','อยู่กลางใจ');
+            INSERT INTO search_docs VALUES(1,'อยู่กลางใจ');",
+        )
+        .unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.search_mode = SearchMode::Exact;
+        let mut effects = Vec::new();
+        let input = |state: &mut AppState, effects: &mut Vec<_>, action| {
+            reduce(state, AppEvent::Input(action), effects);
+        };
+        input(&mut app, &mut effects, Action::OpenSearch);
+        input(&mut app, &mut effects, Action::Paste("wrong".into()));
+        let (old, _, _) = app.catalog_request.take().unwrap();
+        for _ in 0..5 {
+            input(&mut app, &mut effects, Action::Backspace);
+        }
+        input(&mut app, &mut effects, Action::Paste("กลาง".into()));
+        let (latest, view, seek) = app.catalog_request.take().unwrap();
+        assert!(app.catalog_not_before.is_some());
+        app.finish_catalog(old, Err("obsolete".into()));
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        assert!(buffer_to_text(terminal.backend().buffer()).contains("Searching catalog"));
+        app.finish_catalog(latest, Ok(pages(&mut db, &view, &seek).unwrap()));
+        assert_eq!(
+            app.catalog_pages.as_ref().unwrap().current.rows[0].label,
+            "อยู่กลางใจ"
+        );
+        let (send, commands) = std::sync::mpsc::sync_channel(1);
+        let (_reply, replies) = std::sync::mpsc::sync_channel(1);
+        let worker = BrowseClient {
+            send,
+            replies,
+            latest: Default::default(),
+            revision: std::sync::Arc::new(2.into()),
+            last_revision: std::cell::Cell::new(1),
+        };
+        worker.poll(&mut app);
+        let (revision, _, seek) = commands.try_recv().unwrap();
+        assert!(revision > latest);
+        assert_eq!(seek, crate::db::browse::Seek::First);
+        for _ in 0..4 {
+            input(&mut app, &mut effects, Action::Backspace);
+        }
+        app.finish_catalog(revision, Err("obsolete".into()));
+        let (blank, view, seek) = app.catalog_request.take().unwrap();
+        app.finish_catalog(blank, Ok(pages(&mut db, &view, &seek).unwrap()));
+        assert_eq!(app.active_list_len(), 0);
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        assert!(buffer_to_text(terminal.backend().buffer()).contains("Type a query"));
+    }
+
+    #[test]
+    fn catalog_revision_reloads_tracks_and_restores_the_selected_row() {
+        use crate::app::events::Action;
+        use crate::db::browse::{Filter, Seek, View, pages};
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/0001.sql"))
+            .unwrap();
+        db.execute(
+            "INSERT INTO tracks(id,title,title_key) VALUES(1,'Orbit','orbit')",
+            [],
+        )
+        .unwrap();
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.focus = FocusPane::Nav;
+        app.nav_selected = Route::Library.index();
+        reduce(&mut app, AppEvent::Input(Action::MoveDown), &mut Vec::new());
+        let (id, view, seek) = app.catalog_request.take().unwrap();
+        assert_eq!(view, View::Tracks(Filter::All, false));
+        app.finish_catalog(id, Ok(pages(&mut db, &view, &seek).unwrap()));
+
+        let (send, commands) = std::sync::mpsc::sync_channel(1);
+        let (reply, replies) = std::sync::mpsc::sync_channel(1);
+        let worker = BrowseClient {
+            send,
+            replies,
+            latest: Default::default(),
+            revision: std::sync::Arc::new(1.into()),
+            last_revision: std::cell::Cell::new(1),
+        };
+        worker.poll(&mut app);
+        assert!(commands.try_recv().is_err());
+
+        db.execute(
+            "INSERT INTO tracks(id,title,title_key) VALUES(2,'Arrival','arrival')",
+            [],
+        )
+        .unwrap();
+        worker.revision.store(2, Ordering::Release);
+        worker.poll(&mut app);
+        let (refresh, view, seek) = commands.try_recv().unwrap();
+        assert!(refresh > id);
+        assert_eq!(view, View::Tracks(Filter::All, false));
+        assert_eq!(seek, Seek::First);
+
+        reply
+            .send((refresh, Ok(pages(&mut db, &view, &seek).unwrap())))
+            .unwrap();
+        worker.poll(&mut app);
+        let selected = app.current_frame().selected;
+        assert_eq!(selected, 1);
+        let rows = &app.catalog_pages.as_ref().unwrap().current.rows;
+        assert_eq!(rows[selected].label, "Orbit");
+    }
+
+    #[test]
+    fn live_browse_snapshot_restores_parent_and_ignores_old_reply() {
+        use crate::app::events::Action;
+        use crate::db::browse::{View, pages};
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/0001.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO artists VALUES (1,'First Artist','first'),(2,'Selected Artist','selected');
+             INSERT INTO albums(id,title,title_key,release_key,album_artist_id)
+             VALUES (1,'Live Album','live','unique',2),(2,'First Album','first','first',1);
+             INSERT INTO tracks(id,title,title_key,album_id) VALUES(1,'Live Track','live',1),(2,'First Track','first',2);",
+        ).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        let mut effects = Vec::new();
+        let input = |app: &mut AppState, effects: &mut Vec<_>, action| {
+            reduce(app, AppEvent::Input(action), effects);
+        };
+        app.focus = FocusPane::Nav;
+        app.nav_selected = Route::Tracks.index();
+        input(&mut app, &mut effects, Action::MoveDown);
+        let (id, view, seek) = app.catalog_request.take().unwrap();
+        assert_eq!(view, View::Artists);
+        app.finish_catalog(id, Ok(pages(&mut db, &view, &seek).unwrap()));
+        input(&mut app, &mut effects, Action::Enter);
+        input(&mut app, &mut effects, Action::MoveDown);
+        input(&mut app, &mut effects, Action::Enter);
+        let (album_id, album_view, album_seek) = app.catalog_request.take().unwrap();
+        assert_eq!(album_view, View::Albums(Some(2)));
+        app.finish_catalog(
+            album_id,
+            Ok(pages(&mut db, &album_view, &album_seek).unwrap()),
+        );
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        let screen = buffer_to_text(terminal.backend().buffer());
+        assert!(screen.contains("Live Album"), "{screen}");
+        input(&mut app, &mut effects, Action::Back);
+        let (back, view, seek) = app.catalog_request.take().unwrap();
+        app.finish_catalog(album_id, Err("obsolete".into()));
+        assert!(matches!(
+            app.current_frame().view_state,
+            ViewState::Loading { .. }
+        ));
+        app.finish_catalog(back, Ok(pages(&mut db, &view, &seek).unwrap()));
+        assert_eq!(app.current_frame().selected, 1);
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        assert!(buffer_to_text(terminal.backend().buffer()).contains("Selected Artist"));
+    }
 
     struct MockEventSource {
         queue: VecDeque<CrosstermEvent>,

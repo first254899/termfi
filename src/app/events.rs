@@ -159,8 +159,11 @@ pub enum ViewState {
 }
 
 /// One entry in the route navigation stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RouteFrame {
+    catalog: Option<crate::db::browse::View>,
+    seek: crate::db::browse::Seek,
+    bookmark: Option<crate::db::browse::Cursor>,
     pub route: Route,
     pub context: RouteContext,
     pub selected: usize,
@@ -171,6 +174,9 @@ pub struct RouteFrame {
 impl RouteFrame {
     pub fn top_level(route: Route) -> Self {
         Self {
+            catalog: None,
+            seek: crate::db::browse::Seek::First,
+            bookmark: None,
             route,
             context: RouteContext::TopLevel,
             selected: 0,
@@ -184,6 +190,8 @@ impl RouteFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
     AddRoot,
+    Rebuild,
+    Detach { root_id: i64 },
     NewPlaylist,
     RenamePlaylist { index: usize },
     DeleteConfirm { label: String },
@@ -299,8 +307,11 @@ pub enum Action {
     OpenContextMenu,
     CycleSort,
     Scan,
+    Rebuild,
+    Detach,
     CancelScan,
     CycleSearchMode,
+    ToggleDeepSearch,
     MoveQueueUp,
     MoveQueueDown,
     DeleteItem,
@@ -335,6 +346,8 @@ pub enum Event {
 pub enum Effect {
     LoadRoute { request_id: u64, route: Route },
     StartScan(Option<String>),
+    Rebuild,
+    Detach(i64),
     CancelScan,
     PlayTrack { title: String, artist: String },
     TogglePlayback,
@@ -442,6 +455,16 @@ pub fn live_key_bindings(route: Route, context: &RouteContext) -> Vec<KeyBinding
                 scope: "Library",
             });
             bindings.push(KeyBinding {
+                keys: "R",
+                description: "Rebuild all roots (confirm)",
+                scope: "Library",
+            });
+            bindings.push(KeyBinding {
+                keys: "D",
+                description: "Detach selected root (confirm)",
+                scope: "Library",
+            });
+            bindings.push(KeyBinding {
                 keys: "c",
                 description: "Cancel scan",
                 scope: "Library",
@@ -538,6 +561,7 @@ pub fn live_key_bindings(route: Route, context: &RouteContext) -> Vec<KeyBinding
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockRoot {
+    pub id: i64,
     pub path: String,
     pub tracks: u32,
     pub online: bool,
@@ -630,6 +654,11 @@ pub struct MockSetting {
 /// Complete immutable-renderable application state for Phase 1.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub(crate) live_browse: bool,
+    pub(crate) catalog_pages: Option<crate::db::browse::Pages>,
+    pub(crate) catalog_request: Option<(u64, crate::db::browse::View, crate::db::browse::Seek)>,
+    pub(crate) catalog_pending: Option<u64>,
+    pub(crate) catalog_not_before: Option<std::time::Instant>,
     pub focus: FocusPane,
     pub route_stack: Vec<RouteFrame>,
     pub nav_selected: usize,
@@ -652,6 +681,7 @@ pub struct AppState {
     pub search_query: String,
     pub search_editing: bool,
     pub search_mode: SearchMode,
+    search_deep: bool,
     pub help_filter: String,
     pub help_editing: bool,
     pub eq_preset: String,
@@ -763,6 +793,11 @@ impl AppState {
 
         Self {
             focus: FocusPane::Nav,
+            live_browse: false,
+            catalog_pages: None,
+            catalog_request: None,
+            catalog_pending: None,
+            catalog_not_before: None,
             route_stack: vec![RouteFrame::top_level(Route::Library)],
             nav_selected: 0,
             saved_route_selection: [0; 17],
@@ -782,6 +817,7 @@ impl AppState {
             search_query: String::new(),
             search_editing: false,
             search_mode: SearchMode::Fuzzy,
+            search_deep: false,
             help_filter: String::new(),
             help_editing: false,
             eq_preset: "Flat".to_string(),
@@ -794,11 +830,13 @@ impl AppState {
 
             roots: vec![
                 MockRoot {
+                    id: 1,
                     path: r"D:\Music".to_string(),
                     tracks: 8243,
                     online: true,
                 },
                 MockRoot {
+                    id: 2,
                     path: r"E:\Archive".to_string(),
                     tracks: 91024,
                     online: false,
@@ -1097,7 +1135,158 @@ impl AppState {
     }
 
     /// Number of selectable rows on the active route/context.
+    pub(crate) fn catalog_view(&self) -> Option<crate::db::browse::View> {
+        use crate::db::browse::{Filter, View};
+        if !self.live_browse {
+            return None;
+        }
+        let frame = self.current_frame();
+        let album_order = self.track_sort == TrackSort::AlbumOrder;
+        match &frame.catalog {
+            Some(View::Tracks(filter @ Filter::Genre(_), _)) => {
+                return Some(View::Tracks(filter.clone(), album_order));
+            }
+            Some(view) => return Some(view.clone()),
+            None => {}
+        }
+        match (frame.route, &frame.context) {
+            (Route::Artists, _) => Some(View::Artists),
+            (Route::Albums, _) => Some(View::Albums(None)),
+            (Route::Genres, _) => Some(View::Genres),
+            (Route::Folders, _) => Some(View::Roots),
+            (Route::Search, _) => {
+                let query = crate::db::search::Query::new(
+                    &self.search_query,
+                    self.search_mode == SearchMode::Substring,
+                );
+                Some(View::Search(if self.search_mode == SearchMode::Fuzzy {
+                    query.with_fuzzy(self.search_deep)
+                } else {
+                    query
+                }))
+            }
+            (Route::Tracks, RouteContext::TopLevel) => Some(View::Tracks(Filter::All, album_order)),
+            _ => None,
+        }
+    }
+
+    fn load_catalog(&mut self) {
+        self.catalog_pages = None;
+        self.catalog_pending = None;
+        self.catalog_request = None;
+        self.catalog_not_before = None;
+        if let Some(view) = self.catalog_view() {
+            let id = self.alloc_request_id();
+            let frame = self.current_frame_mut();
+            let seek = frame.seek.clone();
+            let message = if matches!(view, crate::db::browse::View::Search(_)) {
+                "Searching catalog…"
+            } else {
+                "Reading catalog…"
+            };
+            frame.view_state = ViewState::Loading {
+                message: message.into(),
+            };
+            self.catalog_pending = Some(id);
+            self.catalog_request = Some((id, view, seek));
+        }
+    }
+
+    pub(crate) fn finish_catalog(
+        &mut self,
+        id: u64,
+        result: Result<crate::db::browse::Pages, String>,
+    ) {
+        if self.catalog_pending != Some(id) {
+            return;
+        }
+        self.catalog_pending = None;
+        match result {
+            Ok(pages) => {
+                let frame = self.current_frame_mut();
+                if let Some(index) = pages
+                    .current
+                    .rows
+                    .iter()
+                    .position(|row| frame.bookmark.as_ref() == Some(&row.cursor))
+                {
+                    frame.selected = index;
+                }
+                frame.view_state = ViewState::Ready;
+                self.catalog_pages = Some(pages);
+                self.sync_empty_view_state();
+                self.clamp_scroll();
+            }
+            Err(reason) => {
+                self.current_frame_mut().view_state = ViewState::Error {
+                    reason,
+                    retry_hint: "Press r to retry".into(),
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn catalog_jump(&mut self, seek: crate::db::browse::Seek, selected: usize) {
+        let frame = self.current_frame_mut();
+        frame.seek = seek;
+        frame.bookmark = None;
+        frame.selected = selected;
+        frame.scroll_offset = 0;
+        self.load_catalog();
+        self.dirty = true;
+    }
+
+    fn remember_catalog_selection(&mut self) {
+        let selected = self.current_frame().selected;
+        if let Some(row) = self
+            .catalog_pages
+            .as_ref()
+            .and_then(|p| p.current.rows.get(selected))
+        {
+            self.current_frame_mut().bookmark = Some(row.cursor.clone());
+        }
+    }
+
+    pub(crate) fn refresh_catalog(&mut self) {
+        if self.current_route() == Route::Search {
+            self.refresh_search(false);
+        } else if self.catalog_view().is_some() {
+            self.remember_catalog_selection();
+            self.load_catalog();
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn refresh_search(&mut self, debounce: bool) {
+        if self.live_browse && self.current_route() == Route::Search {
+            if let Some((at, _)) = self.search_query.char_indices().nth(256) {
+                self.search_query.truncate(at);
+            }
+            if debounce {
+                self.search_deep = false;
+            }
+            self.catalog_jump(crate::db::browse::Seek::First, 0);
+            if debounce {
+                self.catalog_not_before =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(40));
+            }
+        }
+    }
+
+    fn cycle_search_mode(&mut self) {
+        self.search_mode = self.search_mode.next();
+        self.search_deep = false;
+        self.refresh_search(false);
+    }
+
     pub fn active_list_len(&self) -> usize {
+        if self.catalog_view().is_some() {
+            return self
+                .catalog_pages
+                .as_ref()
+                .map_or(0, |p| p.current.rows.len());
+        }
         let frame = self.current_frame();
         match (frame.route, &frame.context) {
             (Route::Library, _) => self.roots.len(),
@@ -1181,6 +1370,7 @@ impl AppState {
         frame.selected = self.saved_route_selection[route.index()];
         self.route_stack.clear();
         self.route_stack.push(frame);
+        self.load_catalog();
         self.search_editing = route == Route::Search;
         self.help_editing = route == Route::Help;
         self.sync_empty_view_state();
@@ -1197,6 +1387,7 @@ impl AppState {
         let route = frame.route;
         self.nav_selected = route.index();
         self.route_stack.push(frame);
+        self.load_catalog();
         self.focus = FocusPane::Content;
         self.search_editing = route == Route::Search;
         self.help_editing = route == Route::Help;
@@ -1213,6 +1404,7 @@ impl AppState {
     fn pop_route(&mut self) -> bool {
         if self.route_stack.len() > 1 {
             self.route_stack.pop();
+            self.load_catalog();
             let route = self.current_route();
             self.nav_selected = route.index();
             self.search_editing = false;
@@ -1262,6 +1454,12 @@ pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
                     frame.selected = frame.selected.min(state.roots.len().saturating_sub(1));
                 }
             }
+            if state.live_browse && state.current_route() == Route::Search {
+                state.refresh_search(false);
+            } else if state.catalog_view().is_some() {
+                state.remember_catalog_selection();
+                state.load_catalog();
+            }
             state.clamp_scroll();
             state.dirty = true;
         }
@@ -1296,12 +1494,25 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
         return;
     }
 
+    if action == Action::ToggleDeepSearch {
+        if let Some(crate::db::browse::View::Search(query)) = state.catalog_view()
+            && let Some(deep) = query.fuzzy_scope()
+        {
+            state.search_deep = !deep;
+            state.refresh_search(false);
+        }
+        return;
+    }
+
     // Text-input mode on Search / Help captures printable chars and Backspace; Esc exits edit mode first.
     if state.is_text_input_active() {
         match action {
             Action::TextChar(ch) => {
                 match state.current_route() {
-                    Route::Search => state.search_query.push(ch),
+                    Route::Search => {
+                        state.search_query.push(ch);
+                        state.refresh_search(true);
+                    }
                     Route::Help => state.help_filter.push(ch),
                     _ => {}
                 }
@@ -1312,6 +1523,10 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             }
             Action::Paste(clean) => {
                 match state.current_route() {
+                    Route::Search if state.live_browse => {
+                        state.search_query.extend(clean.chars().take(256));
+                        state.refresh_search(true);
+                    }
                     Route::Search => state.search_query.push_str(&clean),
                     Route::Help => state.help_filter.push_str(&clean),
                     _ => {}
@@ -1329,6 +1544,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 };
                 if let Some((idx, _)) = field.grapheme_indices(true).next_back() {
                     field.truncate(idx);
+                    state.refresh_search(true);
                     state.current_frame_mut().selected = 0;
                     state.sync_empty_view_state();
                     state.dirty = true;
@@ -1372,7 +1588,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 }
             }
             Action::CycleSearchMode if state.current_route() == Route::Search => {
-                state.search_mode = state.search_mode.next();
+                state.cycle_search_mode();
                 state.dirty = true;
                 return;
             }
@@ -1415,6 +1631,11 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             } else {
                 state.pop_route();
             }
+        }
+        Action::OpenSearch if state.live_browse && state.current_route() == Route::Search => {
+            state.focus = FocusPane::Content;
+            state.search_editing = true;
+            state.dirty = true;
         }
         Action::OpenSearch => {
             state.push_route(RouteFrame::top_level(Route::Search), effects);
@@ -1507,6 +1728,40 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             }
             state.dirty = true;
         }
+        Action::Rebuild | Action::Detach if state.current_route() == Route::Library => {
+            state.dirty = true;
+            if state.scan_active {
+                state.status_notice = Some("Scan busy. Retry after it finishes.".into());
+                return;
+            }
+            let (kind, title, prompt) = if action == Action::Rebuild {
+                (
+                    ModalKind::Rebuild,
+                    "Rebuild library",
+                    "Type rebuild to reread all roots".into(),
+                )
+            } else if let Some(root) = state.roots.get(state.current_frame().selected) {
+                (
+                    ModalKind::Detach { root_id: root.id },
+                    "Detach root",
+                    format!("Type detach for #{} {}", root.id, root.path),
+                )
+            } else {
+                state.status_notice = Some("No root selected".into());
+                return;
+            };
+            state.modal = Some(ModalState {
+                kind,
+                title: title.into(),
+                prompt,
+                input: String::new(),
+                prior_focus: state.focus,
+                default_cancel: true,
+            });
+        }
+        Action::Scan if state.catalog_view().is_some() => {
+            state.catalog_jump(crate::db::browse::Seek::First, 0);
+        }
         Action::Scan => {
             if matches!(state.current_frame().view_state, ViewState::Error { .. }) {
                 state.current_frame_mut().view_state = ViewState::Ready;
@@ -1530,6 +1785,18 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::CycleSort
+            if matches!(
+                state.catalog_view(),
+                Some(crate::db::browse::View::Tracks(
+                    crate::db::browse::Filter::All | crate::db::browse::Filter::Genre(_),
+                    _
+                ))
+            ) =>
+        {
+            state.track_sort = state.track_sort.toggle();
+            state.catalog_jump(crate::db::browse::Seek::First, 0);
+        }
+        Action::CycleSort
             if state.current_route() == Route::Tracks
                 && state.current_frame().context.supports_track_sort() =>
         {
@@ -1551,7 +1818,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::CycleSearchMode if state.current_route() == Route::Search => {
-            state.search_mode = state.search_mode.next();
+            state.cycle_search_mode();
             state.dirty = true;
         }
         Action::MoveQueueUp if state.current_route() == Route::Queue => {
@@ -1693,6 +1960,22 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
                 state.focus = modal.prior_focus;
                 let trimmed = modal.input.trim().to_string();
                 match modal.kind {
+                    ModalKind::Rebuild if trimmed == "rebuild" && !state.scan_active => {
+                        state.scan_active = true;
+                        state.status_notice = Some("Rebuilding library…".into());
+                        effects.push(Effect::Rebuild);
+                    }
+                    ModalKind::Detach { root_id }
+                        if trimmed == "detach"
+                            && !state.scan_active
+                            && state.roots.iter().any(|root| root.id == root_id) =>
+                    {
+                        state.scan_active = true;
+                        effects.push(Effect::Detach(root_id));
+                    }
+                    ModalKind::Rebuild | ModalKind::Detach { .. } => {
+                        state.status_notice = Some("Library change cancelled".into());
+                    }
                     ModalKind::AddRoot if state.scan_active => {
                         state.status_notice = Some("Scan busy. Retry after it finishes.".into());
                     }
@@ -1750,6 +2033,47 @@ fn move_selection(state: &mut AppState, delta: isize, effects: &mut Vec<Effect>)
             }
             let max = len - 1;
             let cur = state.current_frame().selected;
+            let target = cur as isize + delta;
+            if let Some(pages) = &state.catalog_pages {
+                let edge = if target < 0 {
+                    pages
+                        .previous
+                        .as_ref()
+                        .filter(|(_, p)| !p.rows.is_empty())
+                        .map(|(seek, p)| {
+                            (
+                                seek.clone(),
+                                p.clone(),
+                                p.rows.len().saturating_sub(target.unsigned_abs()),
+                            )
+                        })
+                } else if target > max as isize {
+                    pages
+                        .next
+                        .as_ref()
+                        .filter(|(_, p)| !p.rows.is_empty())
+                        .map(|(seek, p)| {
+                            (
+                                seek.clone(),
+                                p.clone(),
+                                (target as usize - len).min(p.rows.len() - 1),
+                            )
+                        })
+                } else {
+                    None
+                };
+                if let Some((seek, page, selected)) = edge {
+                    state.catalog_jump(seek, selected);
+                    state.current_frame_mut().view_state = ViewState::Ready;
+                    state.catalog_pages = Some(crate::db::browse::Pages {
+                        current: page,
+                        previous: None,
+                        next: None,
+                    });
+                    state.clamp_scroll();
+                    return;
+                }
+            }
             let next = (cur as isize + delta).clamp(0, max as isize) as usize;
             if next != cur {
                 state.current_frame_mut().selected = next;
@@ -1773,6 +2097,15 @@ fn jump_selection(state: &mut AppState, to_first: bool, effects: &mut Vec<Effect
             }
         }
         FocusPane::Content => {
+            if state.catalog_view().is_some() {
+                use crate::db::browse::Seek;
+                if to_first {
+                    state.catalog_jump(Seek::First, 0);
+                } else {
+                    state.catalog_jump(Seek::Last, usize::MAX);
+                }
+                return;
+            }
             let len = state.active_list_len();
             if len == 0 {
                 return;
@@ -1801,11 +2134,37 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         return;
     }
 
+    if state.catalog_view().is_some() {
+        use crate::db::browse::View;
+        let selected = state.current_frame().selected;
+        if let Some(row) = state
+            .catalog_pages
+            .as_ref()
+            .and_then(|p| p.current.rows.get(selected))
+            .cloned()
+            && let Some(view) = row.drill
+        {
+            state.current_frame_mut().bookmark = Some(row.cursor);
+            let route = match view {
+                View::Albums(_) => Route::Albums,
+                View::Tracks(..) => Route::Tracks,
+                View::Folder(..) => Route::Folders,
+                _ => return,
+            };
+            let mut next = RouteFrame::top_level(route);
+            next.catalog = Some(view);
+            state.push_route(next, effects);
+        }
+        return;
+    }
     let frame = state.current_frame().clone();
     match (frame.route, &frame.context) {
         (Route::Library, _) => {
             if let Some(root) = state.roots.get(frame.selected).cloned() {
                 let mut next = RouteFrame::top_level(Route::Folders);
+                if state.live_browse {
+                    next.catalog = Some(crate::db::browse::View::Folder(root.id, vec![]));
+                }
                 next.context = RouteContext::FolderPath {
                     path: root.path.clone(),
                     offline: !root.online,
