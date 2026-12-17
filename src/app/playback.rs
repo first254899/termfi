@@ -1,0 +1,582 @@
+use super::events::{AppState, Effect, Event, MockDevice, Route, TransportStatus, reduce};
+use crate::{
+    audio::{
+        Playback,
+        shared::{Endpoint, saved_device},
+    },
+    db::Catalog,
+    devices,
+    library::{identity, scan},
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{
+            AtomicU8, AtomicU64,
+            Ordering::{Acquire, Release},
+        },
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Track {
+    path: PathBuf,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    rate: u32,
+}
+
+fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::error::Error>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT r.path,r.volume,l.rel,l.volume,l.file_id,t.duration_ms,t.rate_hz,a.name,b.title
+         FROM tracks t JOIN locations l ON l.track_id=t.id JOIN roots r ON r.id=l.root_id
+         LEFT JOIN track_artists ta ON ta.track_id=t.id LEFT JOIN artists a ON a.id=ta.artist_id
+         LEFT JOIN albums b ON b.id=t.album_id
+         WHERE t.id=?1 AND r.state='online' AND l.state='present' ORDER BY ta.pos LIMIT 1",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let row = rows.next()?.ok_or("Track missing or offline")?;
+    let root = scan::decode(&row.get::<_, Vec<u8>>(0)?)?;
+    let rel = scan::decode(&row.get::<_, Vec<u8>>(2)?)?;
+    if !identity::root_accessible(&root, &row.get::<_, Vec<u8>>(1)?)
+        || identity::old_path_state(&root, &rel) != identity::PathAbsence::Present
+    {
+        return Err("Track path unavailable or changed".into());
+    }
+    let path = root.join(rel);
+    let (key, meta) = scan::inspect(&path)?;
+    if !meta.is_file()
+        || row
+            .get::<_, Option<Vec<u8>>>(3)?
+            .is_some_and(|v| v != key[..8])
+        || row
+            .get::<_, Option<Vec<u8>>>(4)?
+            .is_some_and(|v| v != key[8..])
+    {
+        return Err("Track identity changed. Rescan the library.".into());
+    }
+    Ok(Track {
+        path,
+        duration_ms: row
+            .get::<_, Option<i64>>(5)?
+            .unwrap_or_default()
+            .try_into()?,
+        rate: row.get::<_, Option<u32>>(6)?.unwrap_or_default(),
+        artist: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        album: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+    })
+}
+
+#[derive(Default)]
+struct Intent {
+    id: Option<i64>,
+    paused: bool,
+    frame: u64,
+    rate: u32,
+    duration_ms: u64,
+    retry: Option<Instant>,
+    failures: usize,
+}
+
+impl Intent {
+    fn command(&mut self, effect: &Effect) {
+        match effect {
+            Effect::LoadTrack(id) | Effect::LoadPaused(id) => {
+                *self = Self {
+                    id: Some(*id),
+                    paused: matches!(effect, Effect::LoadPaused(_)),
+                    ..Self::default()
+                }
+            }
+            Effect::Stop => *self = Self::default(),
+            Effect::TogglePlayback if self.id.is_some() => self.paused = !self.paused,
+            Effect::SeekDeltaSec(delta) => {
+                let limit = if self.duration_ms == 0 {
+                    u64::MAX
+                } else {
+                    (self.duration_ms.saturating_mul(self.rate as u64) / 1000).saturating_sub(1)
+                };
+                self.frame = self
+                    .frame
+                    .saturating_add_signed(delta.saturating_mul(self.rate as i64))
+                    .min(limit);
+            }
+            _ => {}
+        }
+    }
+
+    fn lost(&mut self, now: Instant) {
+        self.retry = Some(now + Duration::from_secs([1, 2, 4, 10][self.failures.min(3)]));
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    fn ready(&mut self) {
+        self.retry = None;
+        self.failures = 0;
+    }
+
+    fn status(&self) -> TransportStatus {
+        if self.id.is_none() {
+            TransportStatus::Idle
+        } else if self.retry.is_some() {
+            TransportStatus::DeviceLost
+        } else if self.paused {
+            TransportStatus::Paused
+        } else {
+            TransportStatus::Playing
+        }
+    }
+}
+
+struct Snapshot {
+    generation: u64,
+    status: TransportStatus,
+    seconds: u32,
+    restart: bool,
+    duration: u32,
+    device: String,
+    endpoint: String,
+    signal: String,
+    artist: String,
+    album: String,
+    notice: Option<String>,
+    ended: Option<bool>,
+}
+
+#[derive(Default)]
+struct Link {
+    generation: Arc<AtomicU64>,
+    stop: AtomicU64,
+    volume: AtomicU8,
+    snapshot: Mutex<Option<Snapshot>>,
+}
+
+pub struct Client {
+    send: mpsc::SyncSender<(u64, Effect)>,
+    link: Arc<Link>,
+    devices: mpsc::Receiver<Vec<MockDevice>>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.link.generation.fetch_add(1, Release);
+    }
+}
+
+impl Client {
+    pub fn start<'s>(scope: &'s thread::Scope<'s, '_>, path: &Path, state: &mut AppState) -> Self {
+        state.queue.clear();
+        state.devices.clear();
+        state.current_title = "No track".into();
+        state.current_artist.clear();
+        state.current_album.clear();
+        state.active_device.clear();
+        state.transport = TransportStatus::Idle;
+        state.position_sec = 0;
+        state.duration_sec = 0;
+        state.volume = 50;
+        let (send, receive) = mpsc::sync_channel(16);
+        let link = Arc::new(Link::default());
+        link.volume.store(state.volume, Release);
+        let worker = link.clone();
+        let path = path.to_owned();
+        scope.spawn(move || run(&path, receive, &worker));
+        let (publish, devices) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            loop {
+                let list = devices::outputs();
+                if let Err(mpsc::TrySendError::Disconnected(_)) = publish.try_send(list) {
+                    break;
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        });
+        Self {
+            send,
+            link,
+            devices,
+        }
+    }
+
+    pub fn poll(&self, state: &mut AppState, effects: &mut Vec<Effect>) {
+        if let Ok(list) = self.devices.try_recv()
+            && list != state.devices
+        {
+            let selected = state
+                .devices
+                .get(state.current_frame().selected)
+                .map(|d| &d.id);
+            let index = list
+                .iter()
+                .position(|d| Some(&d.id) == selected)
+                .unwrap_or(0);
+            state.devices = list;
+            if state.current_route() == Route::Devices {
+                state.current_frame_mut().selected = index;
+                state.sync_empty_view_state();
+            }
+            state.dirty = true;
+        }
+        let snapshot = self
+            .link
+            .snapshot
+            .try_lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        if let Some(s) = snapshot
+            && s.generation == self.link.generation.load(Acquire)
+            && !effects.iter().any(is_control)
+        {
+            state.transport = s.status;
+            state.position_sec = s.seconds;
+            state.restart_previous = s.restart;
+            state.duration_sec = s.duration;
+            state.current_artist = s.artist;
+            state.current_album = s.album;
+            state.device_id = s.device;
+            state.active_device = s.endpoint;
+            state.signal = s.signal;
+            state.dirty = true;
+            if let Some(failed) = s.ended {
+                reduce(state, Event::TrackEnded { failed }, effects);
+            }
+            if let Some(message) = s.notice {
+                state.status_notice = Some(message);
+            }
+        }
+        for effect in effects.iter() {
+            if let Effect::SetVolume(v) = effect {
+                self.link.volume.store(*v, Release);
+            } else if is_control(effect) {
+                let generation = self.link.generation.load(Acquire) + 1;
+                if matches!(effect, Effect::Stop) {
+                    self.link.stop.store(generation, Release);
+                } else if let Err(error) = self.send.try_send((generation, effect.clone())) {
+                    if matches!(effect, Effect::LoadTrack(_) | Effect::LoadPaused(_)) {
+                        self.link.stop.store(generation, Release);
+                        self.link.generation.store(generation, Release);
+                        state.stop_playback(&mut Vec::new());
+                    }
+                    state.status_notice = Some(
+                        match error {
+                            mpsc::TrySendError::Full(_) => "Audio busy. Retry.",
+                            mpsc::TrySendError::Disconnected(_) => "Audio worker stopped",
+                        }
+                        .into(),
+                    );
+                    state.dirty = true;
+                    continue;
+                }
+                self.link.generation.store(generation, Release);
+            }
+        }
+    }
+}
+
+fn is_control(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::LoadTrack(_)
+            | Effect::LoadPaused(_)
+            | Effect::Stop
+            | Effect::TogglePlayback
+            | Effect::SeekDeltaSec(_)
+            | Effect::SelectDevice { .. }
+    )
+}
+
+fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
+    let pin = path.with_file_name("shared-output.txt");
+    let mut notice = None;
+    let mut device = saved_device(&pin).unwrap_or_else(|e| {
+        notice = Some(e.to_string());
+        String::new()
+    });
+    let mut endpoint = device.clone();
+    let mut signal = String::new();
+    let mut intent = Intent::default();
+    let mut generation = 0;
+    let mut player: Option<Playback> = None;
+    let mut track: Option<Track> = None;
+    let mut pending_device = None;
+    let mut previous = None;
+    let mut publish = Instant::now();
+    let mut check = Instant::now();
+    let mut ended = None;
+    let mut dirty = true;
+    let mut pending_seek = 0i64;
+    let mut queued = None;
+    loop {
+        if generation != link.generation.load(Acquire) {
+            if let Some(mut old) = player.take() {
+                intent.frame = old.cursor();
+            }
+            let stop = link.stop.load(Acquire);
+            let (seq, command) = if stop > generation {
+                pending_device = None;
+                queued = receive.try_iter().find(|(id, _)| *id > stop);
+                (stop, Effect::Stop)
+            } else if let Some(msg) = queued.take() {
+                msg
+            } else {
+                match receive.recv_timeout(Duration::from_millis(15)) {
+                    Ok((seq, _)) if seq <= generation => continue,
+                    Ok(msg) => msg,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                }
+            };
+            generation = seq;
+            match &command {
+                Effect::LoadTrack(_) | Effect::LoadPaused(_) | Effect::Stop => {
+                    pending_seek = 0;
+                    signal.clear();
+                    track = None;
+                    previous = None;
+                    ended = None;
+                    notice = matches!(command, Effect::Stop).then(|| "Stopped".into());
+                }
+                Effect::SelectDevice { name } => pending_device = Some(name.clone()),
+                Effect::TogglePlayback if !intent.paused => notice = Some("Paused".into()),
+                Effect::SeekDeltaSec(delta) => {
+                    previous.get_or_insert(intent.frame);
+                    if track.is_none() {
+                        pending_seek = pending_seek.saturating_add(*delta).max(0);
+                    }
+                }
+                _ => {}
+            }
+            intent.command(&command);
+            dirty = true;
+            continue;
+        }
+        let cancelled = || generation != link.generation.load(Acquire);
+        let open = |id: &str, origin| {
+            Endpoint::open(
+                devices::select(id)?,
+                0,
+                origin,
+                Some((&link.generation, generation)),
+            )
+        };
+        if let Some(id) = pending_device.take() {
+            match open(&id, 0).and_then(|ep| {
+                ep.save(&pin, &id)?;
+                Ok(ep.description)
+            }) {
+                Ok(label) => {
+                    device = id;
+                    endpoint = label;
+                    intent.ready();
+                    notice = Some("Output selected".into());
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    pending_device = Some(id);
+                    continue;
+                }
+                Err(e) => notice = Some(format!("Output unchanged: {e}")),
+            }
+        }
+        if let Some(id) = intent.id
+            && track.is_none()
+            && (!intent.paused || dirty)
+        {
+            match Catalog::open_reader(path)
+                .map_err(|e| e.to_string())
+                .and_then(|db| resolve(&db, id).map_err(|e| e.to_string()))
+            {
+                Ok(t) => {
+                    intent.rate = t.rate;
+                    intent.duration_ms = t.duration_ms;
+                    if pending_seek != 0 {
+                        intent.command(&Effect::SeekDeltaSec(pending_seek));
+                        pending_seek = 0;
+                    }
+                    track = Some(t);
+                }
+                Err(e) if intent.paused => {
+                    notice = Some(format!("Paused track unavailable: {e}"));
+                }
+                Err(e) => {
+                    notice = Some(format!("Skipping track: {e}"));
+                    ended = Some(true);
+                    intent = Intent::default();
+                }
+            }
+        }
+        let now = Instant::now();
+        if let Some(t) = &track
+            && player.is_none()
+            && intent.retry.is_none_or(|deadline| now >= deadline)
+            && (!intent.paused || intent.retry.is_some() || now >= check || previous.is_some())
+        {
+            check = now + Duration::from_secs(1);
+            dirty = true;
+            if intent.paused && previous.is_none() && intent.retry.is_none() {
+                if let Err(e) = devices::select(&device) {
+                    intent.lost(now);
+                    notice = Some(e.to_string());
+                }
+            } else {
+                match open(&device, intent.frame) {
+                    Ok(ep) => {
+                        endpoint.clone_from(&ep.description);
+                        intent.ready();
+                        if !intent.paused || previous.is_some() {
+                            match Playback::open(
+                                &t.path,
+                                intent.frame,
+                                ep,
+                                link.volume.load(Acquire),
+                                &cancelled,
+                            ) {
+                                Ok(session) => {
+                                    intent.rate = session.rate();
+                                    signal = session.signal();
+                                    previous = None;
+                                    if !intent.paused {
+                                        player = Some(session);
+                                    }
+                                    notice.get_or_insert_with(|| {
+                                        if intent.paused { "Paused" } else { "Playing" }.into()
+                                    });
+                                }
+                                Err(_) if cancelled() => continue,
+                                Err(e) => {
+                                    if let Some(old) = previous.take() {
+                                        intent.frame = old;
+                                        intent.paused = true;
+                                        notice = Some(format!("Seek failed: {e}"));
+                                    } else {
+                                        notice = Some(format!("Skipping track: {e}"));
+                                        intent = Intent::default();
+                                        track = None;
+                                        ended = Some(true);
+                                    }
+                                }
+                            }
+                        } else {
+                            notice = Some("Device restored. Paused".into());
+                        }
+                    }
+                    Err(_) if cancelled() => continue,
+                    Err(e) => {
+                        intent.lost(Instant::now());
+                        notice = Some(format!("{e}. Retrying…"));
+                    }
+                }
+            }
+        }
+        if let Some(active) = &mut player {
+            let result = active.pump(link.volume.load(Acquire), &cancelled);
+            intent.frame = active.cursor();
+            match result {
+                Ok(false) => {}
+                _ if cancelled() => continue,
+                Ok(true) => {
+                    player = None;
+                    track = None;
+                    intent = Intent::default();
+                    ended = Some(false);
+                    dirty = true;
+                }
+                Err(e) => {
+                    if active.lost() || e.kind() == io::ErrorKind::TimedOut {
+                        intent.lost(Instant::now());
+                        notice = Some(format!("Output lost: {e}. Retrying…"));
+                    } else {
+                        intent = Intent::default();
+                        track = None;
+                        ended = Some(true);
+                        notice = Some(format!("Decode failed: {e}"));
+                    }
+                    player = None;
+                    dirty = true;
+                }
+            }
+        }
+        if dirty || (player.is_some() && Instant::now() >= publish) {
+            let rate = u64::from(intent.rate.max(1));
+            let snapshot = Snapshot {
+                generation,
+                status: intent.status(),
+                seconds: (intent.frame / rate).min(u32::MAX as u64) as u32,
+                restart: intent.frame > 3 * rate,
+                duration: intent.duration_ms.div_ceil(1000).min(u32::MAX as u64) as u32,
+                device: device.clone(),
+                endpoint: endpoint.clone(),
+                signal: signal.clone(),
+                artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
+                album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
+                notice: notice.take(),
+                ended: ended.take(),
+            };
+            *link.snapshot.lock().unwrap() = Some(snapshot);
+            dirty = false;
+            publish = Instant::now() + Duration::from_millis(100);
+        }
+        if player.is_none() {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_commands_cannot_block_stop() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (_, devices) = mpsc::sync_channel(1);
+        let client = Client {
+            send,
+            devices,
+            link: Arc::default(),
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        client.poll(
+            &mut app,
+            &mut vec![Effect::LoadTrack(9), Effect::SeekDeltaSec(5), Effect::Stop],
+        );
+        assert_eq!(receive.try_recv().unwrap(), (1, Effect::LoadTrack(9)));
+        assert_eq!(client.link.stop.load(Acquire), 2);
+        assert_eq!(client.link.generation.load(Acquire), 2);
+        assert!(app.status_notice.unwrap().contains("busy"));
+    }
+
+    #[test]
+    fn fake_clock_loss_seek_pause_resume_and_stop() {
+        let now = Instant::now();
+        let mut s = Intent::default();
+        s.command(&Effect::LoadTrack(32));
+        s.rate = 44100;
+        s.duration_ms = 8000;
+        s.command(&Effect::TogglePlayback);
+        for delay in [1, 2, 4, 10, 10] {
+            s.lost(now);
+            assert_eq!(s.status(), TransportStatus::DeviceLost);
+            assert_eq!(s.retry, Some(now + Duration::from_secs(delay)));
+        }
+        s.command(&Effect::SeekDeltaSec(5));
+        s.command(&Effect::SeekDeltaSec(5));
+        assert_eq!(s.frame, 8 * 44100 - 1);
+        s.ready();
+        assert_eq!(s.status(), TransportStatus::Paused);
+        s.lost(now);
+        s.command(&Effect::TogglePlayback);
+        s.ready();
+        assert_eq!(s.status(), TransportStatus::Playing);
+        s.command(&Effect::SeekDeltaSec(-10));
+        assert_eq!(s.frame, 0);
+        s.lost(now);
+        s.command(&Effect::Stop);
+        assert_eq!(s.status(), TransportStatus::Idle);
+        assert_eq!(s.retry, None);
+    }
+}

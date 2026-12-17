@@ -105,6 +105,9 @@ fn translate_key(
                 Some(Action::SwitchPane)
             }
             KeyCode::F(2) if !modal_open && !is_repeat => Some(Action::CycleSearchMode),
+            KeyCode::F(3) if !modal_open && !is_repeat && route == Route::Search => {
+                Some(Action::ToggleDeepSearch)
+            }
             KeyCode::Backspace => Some(Action::Backspace),
             KeyCode::Char(ch) if !is_repeat && !ch.is_control() => {
                 if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -137,6 +140,7 @@ fn translate_key(
         KeyCode::Char('h') | KeyCode::Backspace if !is_repeat => Some(Action::Back),
         KeyCode::Esc if !is_repeat => Some(Action::Cancel),
         KeyCode::Char(' ') if !is_repeat => Some(Action::TogglePlayPause),
+        KeyCode::Char('x') if !is_repeat => Some(Action::Stop),
         KeyCode::Char('n') if !is_repeat => {
             if route == Route::Playlists {
                 Some(Action::NewPlaylist)
@@ -151,12 +155,34 @@ fn translate_key(
         KeyCode::Char('?') if !is_repeat => Some(Action::OpenHelp),
         KeyCode::Char('a') if !is_repeat => Some(Action::OpenContextMenu),
         KeyCode::Char('s') if !is_repeat => Some(Action::CycleSort),
+        KeyCode::Char('r') if !is_repeat && route == Route::Queue => Some(Action::CycleRepeat),
         KeyCode::Char('r') if !is_repeat => Some(Action::Scan),
+        KeyCode::Char('R') if !is_repeat && route == Route::Library => Some(Action::Rebuild),
+        KeyCode::Char('D') if !is_repeat && route == Route::Library => Some(Action::Detach),
         KeyCode::Char('c') if !is_repeat => Some(Action::CancelScan),
         KeyCode::F(2) if !is_repeat => Some(Action::CycleSearchMode),
-        KeyCode::Char('K') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueUp),
-        KeyCode::Char('J') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueDown),
+        KeyCode::F(3) if !is_repeat && route == Route::Search => Some(Action::ToggleDeepSearch),
+        KeyCode::Char('K') if !is_repeat && matches!(route, Route::Queue | Route::Tracks) => {
+            Some(Action::MoveQueueUp)
+        }
+        KeyCode::Char('J') if !is_repeat && matches!(route, Route::Queue | Route::Tracks) => {
+            Some(Action::MoveQueueDown)
+        }
+        KeyCode::Char('E') if !is_repeat && route == Route::Playlists => Some(Action::Enqueue),
         KeyCode::Delete if !is_repeat => Some(Action::DeleteItem),
+        KeyCode::Char('e')
+            if !is_repeat
+                && matches!(
+                    route,
+                    Route::Queue
+                        | Route::Folders
+                        | Route::Tracks
+                        | Route::Search
+                        | Route::Favorites
+                ) =>
+        {
+            Some(Action::Enqueue)
+        }
         KeyCode::Char('e') if !is_repeat => Some(Action::RenamePlaylist),
         KeyCode::Char('f') if !is_repeat => Some(Action::ToggleFavorite),
         KeyCode::Char('p') if !is_repeat => Some(Action::CyclePresets),
@@ -177,6 +203,43 @@ mod tests {
             kind,
             state: KeyEventState::NONE,
         })
+    }
+
+    #[test]
+    fn library_confirmation_keys_are_local_and_ignore_repeat() {
+        for (key, action) in [('R', Action::Rebuild), ('D', Action::Detach)] {
+            let event = |kind| key_event(KeyCode::Char(key), kind, KeyModifiers::SHIFT);
+            assert_eq!(
+                translate_event(
+                    event(KeyEventKind::Press),
+                    Route::Library,
+                    false,
+                    false,
+                    false
+                ),
+                Some(AppEvent::Input(action))
+            );
+            assert_eq!(
+                translate_event(
+                    event(KeyEventKind::Repeat),
+                    Route::Library,
+                    false,
+                    false,
+                    false
+                ),
+                None
+            );
+            assert_eq!(
+                translate_event(
+                    event(KeyEventKind::Press),
+                    Route::Tracks,
+                    false,
+                    false,
+                    false
+                ),
+                None
+            );
+        }
     }
 
     #[test]

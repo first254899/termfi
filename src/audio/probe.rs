@@ -1,6 +1,12 @@
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use symphonia::core::{
     codecs::audio::well_known::*,
     common::Limit,
@@ -9,11 +15,54 @@ use symphonia::core::{
     meta::MetadataOptions,
 };
 use symphonia_common::apple::audio::alac::MagicCookie;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+
+pub(crate) const TAG_LIMIT: usize = 6 << 20;
+
+pub(crate) fn open_file(path: &Path) -> io::Result<(File, u64)> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular media file",
+        ));
+    }
+    let mut header = [0; 10];
+    file.read_exact(&mut header)?;
+    let mut offset = 0;
+    if header.starts_with(b"ID3") {
+        let size = header[6..]
+            .iter()
+            .fold(0usize, |n, b| (n << 7) | *b as usize);
+        if size > TAG_LIMIT || header[6..].iter().any(|b| *b >= 128) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid or oversized ID3",
+            ));
+        }
+        offset = size as u64 + 10;
+        if offset > meta.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Truncated ID3",
+            ));
+        }
+    }
+    file.rewind()?;
+    Ok((file, offset))
+}
 
 // MP4 ilst can ignore MetadataOptions. Seeking must not replenish this budget.
 pub(crate) struct Limited {
     reader: io::Take<File>,
     start: u64,
+    playback: Option<Arc<AtomicBool>>,
 }
 
 impl Limited {
@@ -21,12 +70,26 @@ impl Limited {
         Ok(Self {
             start: file.stream_position()?,
             reader: file.take(budget),
+            playback: None,
         })
+    }
+
+    pub(crate) fn for_playback(file: File, allow: Arc<AtomicBool>) -> io::Result<Self> {
+        let mut source = Self::new(file, LIMIT as u64)?;
+        source.playback = Some(allow);
+        Ok(source)
     }
 }
 
 impl Read for Limited {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|allow| allow.load(Ordering::Relaxed))
+        {
+            return self.reader.get_mut().read(buf);
+        }
         if self.reader.limit() == 0 {
             return Err(io::Error::other("Probe limit exceeded"));
         }

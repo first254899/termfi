@@ -158,7 +158,10 @@ Moves and deletes address entry IDs. Show pending commit and recover from revisi
 +-------------------------------------------------------+
 ```
 
-Enter opens editable entries. Add via track action menu. Confirm deletion of the named playlist; duplicates retain separate positions.
+Use `n` to create a playlist, `e` to rename it and `E` to append it to the queue.
+On a track press `a`, enter an existing playlist name and press Enter. Press `f` to toggle a favorite.
+Enter on a playlist opens its entries. Use `J` and `K` to move the selected copy down or up and Delete to remove it.
+Delete on a playlist requires typing `delete` to confirm. Esc cancels.
 
 ### Favorites
 

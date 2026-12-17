@@ -1,3 +1,5 @@
+use super::collections::{Change, Collections, Key};
+use super::queue::{Edit, Queue};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// All 17 documented routes in `docs/UI_DESIGN.md`.
@@ -125,7 +127,7 @@ pub enum RouteContext {
     AlbumTracks { album: String, artist: String },
     GenreTracks { genre: String },
     FolderPath { path: String, offline: bool },
-    PlaylistEntries { playlist: String },
+    PlaylistEntries { playlist: String, id: Option<i64> },
 }
 
 impl RouteContext {
@@ -159,8 +161,11 @@ pub enum ViewState {
 }
 
 /// One entry in the route navigation stack.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RouteFrame {
+    catalog: Option<crate::db::browse::View>,
+    seek: crate::db::browse::Seek,
+    bookmark: Option<crate::db::browse::Cursor>,
     pub route: Route,
     pub context: RouteContext,
     pub selected: usize,
@@ -171,6 +176,9 @@ pub struct RouteFrame {
 impl RouteFrame {
     pub fn top_level(route: Route) -> Self {
         Self {
+            catalog: None,
+            seek: crate::db::browse::Seek::First,
+            bookmark: None,
             route,
             context: RouteContext::TopLevel,
             selected: 0,
@@ -183,7 +191,12 @@ impl RouteFrame {
 /// Active modal kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
+    AddTrack(i64),
+    RenameList(Key),
+    DeleteList(Key),
     AddRoot,
+    Rebuild,
+    Detach { root_id: i64 },
     NewPlaylist,
     RenamePlaylist { index: usize },
     DeleteConfirm { label: String },
@@ -288,6 +301,9 @@ pub enum Action {
     Back,
     Cancel,
     TogglePlayPause,
+    Enqueue,
+    CycleRepeat,
+    Stop,
     NextTrack,
     PrevTrack,
     VolumeUp,
@@ -299,8 +315,11 @@ pub enum Action {
     OpenContextMenu,
     CycleSort,
     Scan,
+    Rebuild,
+    Detach,
     CancelScan,
     CycleSearchMode,
+    ToggleDeepSearch,
     MoveQueueUp,
     MoveQueueDown,
     DeleteItem,
@@ -320,6 +339,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Event {
+    TrackEnded { failed: bool },
     Input(Action),
     Resize(u16, u16),
     Tick,
@@ -335,9 +355,14 @@ pub enum Event {
 pub enum Effect {
     LoadRoute { request_id: u64, route: Route },
     StartScan(Option<String>),
+    Rebuild,
+    Detach(i64),
     CancelScan,
     PlayTrack { title: String, artist: String },
     TogglePlayback,
+    LoadTrack(i64),
+    LoadPaused(i64),
+    Stop,
     NextTrack,
     PrevTrack,
     SetVolume(u8),
@@ -442,6 +467,16 @@ pub fn live_key_bindings(route: Route, context: &RouteContext) -> Vec<KeyBinding
                 scope: "Library",
             });
             bindings.push(KeyBinding {
+                keys: "R",
+                description: "Rebuild all roots (confirm)",
+                scope: "Library",
+            });
+            bindings.push(KeyBinding {
+                keys: "D",
+                description: "Detach selected root (confirm)",
+                scope: "Library",
+            });
+            bindings.push(KeyBinding {
                 keys: "c",
                 description: "Cancel scan",
                 scope: "Library",
@@ -538,6 +573,7 @@ pub fn live_key_bindings(route: Route, context: &RouteContext) -> Vec<KeyBinding
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockRoot {
+    pub id: i64,
     pub path: String,
     pub tracks: u32,
     pub online: bool,
@@ -582,6 +618,8 @@ pub struct MockFolderEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockQueueItem {
+    pub track_id: i64,
+    pub id: i64,
     pub title: String,
     pub artist: String,
     pub state: &'static str,
@@ -616,6 +654,7 @@ pub struct MockEqBand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockDevice {
+    pub id: String,
     pub name: String,
     pub status: &'static str,
     pub available: bool,
@@ -630,6 +669,11 @@ pub struct MockSetting {
 /// Complete immutable-renderable application state for Phase 1.
 #[derive(Debug, Clone)]
 pub struct AppState {
+    pub(crate) live_browse: bool,
+    pub(crate) catalog_pages: Option<crate::db::browse::Pages>,
+    pub(crate) catalog_request: Option<(u64, crate::db::browse::View, crate::db::browse::Seek)>,
+    pub(crate) catalog_pending: Option<u64>,
+    pub(crate) catalog_not_before: Option<std::time::Instant>,
     pub focus: FocusPane,
     pub route_stack: Vec<RouteFrame>,
     pub nav_selected: usize,
@@ -646,12 +690,17 @@ pub struct AppState {
     pub duration_sec: u32,
     pub volume: u8,
     pub active_device: String,
+    pub device_id: String,
+    pub signal: String,
+    pub playing_id: Option<i64>,
+    pub restart_previous: bool,
 
     // Route-specific interactive state
     pub track_sort: TrackSort,
     pub search_query: String,
     pub search_editing: bool,
     pub search_mode: SearchMode,
+    search_deep: bool,
     pub help_filter: String,
     pub help_editing: bool,
     pub eq_preset: String,
@@ -670,6 +719,8 @@ pub struct AppState {
     pub genres: Vec<MockGenre>,
     pub folders: Vec<MockFolderEntry>,
     pub queue: Vec<MockQueueItem>,
+    pub(crate) queue_state: Queue,
+    pub(crate) collections: Collections,
     pub playlists: Vec<MockPlaylist>,
     pub favorites: Vec<MockFavorite>,
     pub recent: Vec<MockRecent>,
@@ -763,6 +814,11 @@ impl AppState {
 
         Self {
             focus: FocusPane::Nav,
+            live_browse: false,
+            catalog_pages: None,
+            catalog_request: None,
+            catalog_pending: None,
+            catalog_not_before: None,
             route_stack: vec![RouteFrame::top_level(Route::Library)],
             nav_selected: 0,
             saved_route_selection: [0; 17],
@@ -770,6 +826,10 @@ impl AppState {
             mouse_enabled,
 
             transport: TransportStatus::Playing,
+            device_id: String::new(),
+            signal: String::new(),
+            playing_id: None,
+            restart_previous: false,
             current_title: "One Summer".to_string(),
             current_artist: "Mali".to_string(),
             current_album: "Evening Songs".to_string(),
@@ -782,6 +842,7 @@ impl AppState {
             search_query: String::new(),
             search_editing: false,
             search_mode: SearchMode::Fuzzy,
+            search_deep: false,
             help_filter: String::new(),
             help_editing: false,
             eq_preset: "Flat".to_string(),
@@ -794,11 +855,13 @@ impl AppState {
 
             roots: vec![
                 MockRoot {
+                    id: 1,
                     path: r"D:\Music".to_string(),
                     tracks: 8243,
                     online: true,
                 },
                 MockRoot {
+                    id: 2,
                     path: r"E:\Archive".to_string(),
                     tracks: 91024,
                     online: false,
@@ -860,18 +923,26 @@ impl AppState {
                     is_dir: false,
                 },
             ],
+            queue_state: Queue::default(),
+            collections: Collections::default(),
             queue: vec![
                 MockQueueItem {
+                    track_id: 1,
+                    id: 1,
                     title: "One Summer".to_string(),
                     artist: "Mali".to_string(),
                     state: "Playing",
                 },
                 MockQueueItem {
+                    track_id: 2,
+                    id: 2,
                     title: "Night Bus".to_string(),
                     artist: "Lum".to_string(),
                     state: "Next",
                 },
                 MockQueueItem {
+                    track_id: 3,
+                    id: 3,
                     title: "เพลงกลางคืน".to_string(),
                     artist: "มาลี".to_string(),
                     state: "Queued",
@@ -912,16 +983,19 @@ impl AppState {
             eq_bands,
             devices: vec![
                 MockDevice {
+                    id: String::new(),
                     name: "System default (Speakers)".to_string(),
                     status: "active",
                     available: true,
                 },
                 MockDevice {
+                    id: String::new(),
                     name: "USB DAC".to_string(),
                     status: "connected",
                     available: true,
                 },
                 MockDevice {
+                    id: String::new(),
                     name: "Studio DAC".to_string(),
                     status: "unavailable",
                     available: false,
@@ -1004,7 +1078,56 @@ impl AppState {
             None => (Route::Library, &RouteContext::TopLevel),
         };
         let q = self.help_filter.trim().to_lowercase();
-        live_key_bindings(context_route, context_ctx)
+        let mut bindings = live_key_bindings(context_route, context_ctx);
+        if self.live_browse {
+            if context_route == Route::Playlists {
+                bindings.push(KeyBinding {
+                    keys: "E",
+                    description: "Enqueue playlist",
+                    scope: "Playlists",
+                });
+            }
+            if matches!(context_ctx, RouteContext::PlaylistEntries { .. }) {
+                bindings.push(KeyBinding {
+                    keys: "J / K / Del",
+                    description: "Move down / up / remove",
+                    scope: "Playlist",
+                });
+            }
+            if matches!(
+                context_route,
+                Route::Tracks | Route::Folders | Route::Search | Route::Queue | Route::Favorites
+            ) {
+                bindings.push(KeyBinding {
+                    keys: "a / f",
+                    description: "Add to playlist / toggle favorite",
+                    scope: "Tracks",
+                });
+            }
+            if context_route == Route::Queue {
+                bindings.push(KeyBinding {
+                    keys: "r",
+                    description: "Repeat off / all / one",
+                    scope: "Queue",
+                });
+            }
+            if matches!(
+                context_route,
+                Route::Tracks | Route::Folders | Route::Search | Route::Queue | Route::Favorites
+            ) {
+                bindings.push(KeyBinding {
+                    keys: "e",
+                    description: "Append track to queue",
+                    scope: "Tracks",
+                });
+            }
+            bindings.push(KeyBinding {
+                keys: "x",
+                description: "Stop playback",
+                scope: "Global",
+            });
+        }
+        bindings
             .into_iter()
             .filter(|b| {
                 q.is_empty()
@@ -1035,7 +1158,7 @@ impl AppState {
                 });
                 return rows.into_iter().map(|t| t.id).collect();
             }
-            RouteContext::PlaylistEntries { playlist } => {
+            RouteContext::PlaylistEntries { playlist, .. } => {
                 let Some(pl) = self.playlists.iter().find(|p| p.name == *playlist) else {
                     return Vec::new();
                 };
@@ -1097,7 +1220,172 @@ impl AppState {
     }
 
     /// Number of selectable rows on the active route/context.
+    pub(crate) fn catalog_view(&self) -> Option<crate::db::browse::View> {
+        use crate::db::browse::{Filter, View};
+        if !self.live_browse {
+            return None;
+        }
+        let frame = self.current_frame();
+        let album_order = self.track_sort == TrackSort::AlbumOrder;
+        match &frame.catalog {
+            Some(View::Tracks(filter @ Filter::Genre(_), _)) => {
+                return Some(View::Tracks(filter.clone(), album_order));
+            }
+            Some(view) => return Some(view.clone()),
+            None => {}
+        }
+        match (frame.route, &frame.context) {
+            (Route::Artists, _) => Some(View::Artists),
+            (Route::Albums, _) => Some(View::Albums(None)),
+            (Route::Genres, _) => Some(View::Genres),
+            (Route::Folders, _) => Some(View::Roots),
+            (Route::Search, _) => {
+                let query = crate::db::search::Query::new(
+                    &self.search_query,
+                    self.search_mode == SearchMode::Substring,
+                );
+                Some(View::Search(if self.search_mode == SearchMode::Fuzzy {
+                    query.with_fuzzy(self.search_deep)
+                } else {
+                    query
+                }))
+            }
+            (Route::Tracks, RouteContext::TopLevel) => Some(View::Tracks(Filter::All, album_order)),
+            _ => None,
+        }
+    }
+
+    fn load_catalog(&mut self) {
+        self.catalog_pages = None;
+        self.catalog_pending = None;
+        self.catalog_request = None;
+        self.catalog_not_before = None;
+        if let Some(view) = self.catalog_view() {
+            let id = self.alloc_request_id();
+            let frame = self.current_frame_mut();
+            let seek = frame.seek.clone();
+            let message = if matches!(view, crate::db::browse::View::Search(_)) {
+                "Searching catalog…"
+            } else {
+                "Reading catalog…"
+            };
+            frame.view_state = ViewState::Loading {
+                message: message.into(),
+            };
+            self.catalog_pending = Some(id);
+            self.catalog_request = Some((id, view, seek));
+        }
+    }
+
+    pub(crate) fn finish_catalog(
+        &mut self,
+        id: u64,
+        result: Result<crate::db::browse::Pages, String>,
+    ) {
+        if self.catalog_pending != Some(id) {
+            return;
+        }
+        self.catalog_pending = None;
+        match result {
+            Ok(pages) => {
+                let frame = self.current_frame_mut();
+                if let Some(index) = pages
+                    .current
+                    .rows
+                    .iter()
+                    .position(|row| frame.bookmark.as_ref() == Some(&row.cursor))
+                {
+                    frame.selected = index;
+                }
+                frame.view_state = ViewState::Ready;
+                self.catalog_pages = Some(pages);
+                self.sync_empty_view_state();
+                self.clamp_scroll();
+            }
+            Err(reason) => {
+                self.current_frame_mut().view_state = ViewState::Error {
+                    reason,
+                    retry_hint: "Press r to retry".into(),
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn catalog_jump(&mut self, seek: crate::db::browse::Seek, selected: usize) {
+        let frame = self.current_frame_mut();
+        frame.seek = seek;
+        frame.bookmark = None;
+        frame.selected = selected;
+        frame.scroll_offset = 0;
+        self.load_catalog();
+        self.dirty = true;
+    }
+
+    fn remember_catalog_selection(&mut self) {
+        let selected = self.current_frame().selected;
+        if let Some(row) = self
+            .catalog_pages
+            .as_ref()
+            .and_then(|p| p.current.rows.get(selected))
+        {
+            self.current_frame_mut().bookmark = Some(row.cursor.clone());
+        }
+    }
+
+    pub(crate) fn refresh_catalog(&mut self) {
+        if self.current_route() == Route::Search {
+            self.refresh_search(false);
+        } else if self.catalog_view().is_some() {
+            self.remember_catalog_selection();
+            self.load_catalog();
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) fn refresh_search(&mut self, debounce: bool) {
+        if self.live_browse && self.current_route() == Route::Search {
+            if let Some((at, _)) = self.search_query.char_indices().nth(256) {
+                self.search_query.truncate(at);
+            }
+            if debounce {
+                self.search_deep = false;
+            }
+            self.catalog_jump(crate::db::browse::Seek::First, 0);
+            if debounce {
+                self.catalog_not_before =
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(40));
+            }
+        }
+    }
+
+    fn cycle_search_mode(&mut self) {
+        self.search_mode = self.search_mode.next();
+        self.search_deep = false;
+        self.refresh_search(false);
+    }
+
     pub fn active_list_len(&self) -> usize {
+        if self.live_browse {
+            match self.current_route() {
+                Route::Playlists => return self.collections.lists.len(),
+                Route::Favorites => return self.collections.favorites.len(),
+                _ if matches!(
+                    self.current_frame().context,
+                    RouteContext::PlaylistEntries { .. }
+                ) =>
+                {
+                    return self.open_playlist().map_or(0, |p| p.entries.len());
+                }
+                _ => {}
+            }
+        }
+        if self.catalog_view().is_some() {
+            return self
+                .catalog_pages
+                .as_ref()
+                .map_or(0, |p| p.current.rows.len());
+        }
         let frame = self.current_frame();
         match (frame.route, &frame.context) {
             (Route::Library, _) => self.roots.len(),
@@ -1131,7 +1419,7 @@ impl AppState {
         id
     }
 
-    fn sync_empty_view_state(&mut self) {
+    pub(crate) fn sync_empty_view_state(&mut self) {
         let len = self.active_list_len();
         let route = self.current_route();
         let frame = self.current_frame_mut();
@@ -1161,7 +1449,7 @@ impl AppState {
         }
     }
 
-    fn clamp_scroll(&mut self) {
+    pub(crate) fn clamp_scroll(&mut self) {
         let visible = self.viewport_rows.max(1);
         let frame = self.current_frame_mut();
         if frame.selected < frame.scroll_offset {
@@ -1181,6 +1469,7 @@ impl AppState {
         frame.selected = self.saved_route_selection[route.index()];
         self.route_stack.clear();
         self.route_stack.push(frame);
+        self.load_catalog();
         self.search_editing = route == Route::Search;
         self.help_editing = route == Route::Help;
         self.sync_empty_view_state();
@@ -1197,6 +1486,7 @@ impl AppState {
         let route = frame.route;
         self.nav_selected = route.index();
         self.route_stack.push(frame);
+        self.load_catalog();
         self.focus = FocusPane::Content;
         self.search_editing = route == Route::Search;
         self.help_editing = route == Route::Help;
@@ -1213,6 +1503,7 @@ impl AppState {
     fn pop_route(&mut self) -> bool {
         if self.route_stack.len() > 1 {
             self.route_stack.pop();
+            self.load_catalog();
             let route = self.current_route();
             self.nav_selected = route.index();
             self.search_editing = false;
@@ -1229,6 +1520,7 @@ impl AppState {
 /// Synchronous reducer translating `Event` into state transitions and `Effect`s.
 pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
     match event {
+        Event::TrackEnded { failed } => state.queue_step(false, Some(failed)),
         Event::Shutdown => {
             state.should_quit = true;
         }
@@ -1238,7 +1530,10 @@ pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
             state.dirty = true;
         }
         Event::Tick => {
-            if state.transport == TransportStatus::Playing && state.duration_sec > 0 {
+            if !state.live_browse
+                && state.transport == TransportStatus::Playing
+                && state.duration_sec > 0
+            {
                 state.position_sec = (state.position_sec + 1).min(state.duration_sec);
                 state.dirty = true;
             }
@@ -1261,6 +1556,12 @@ pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
                     frame.view_state = ViewState::Ready;
                     frame.selected = frame.selected.min(state.roots.len().saturating_sub(1));
                 }
+            }
+            if state.live_browse && state.current_route() == Route::Search {
+                state.refresh_search(false);
+            } else if state.catalog_view().is_some() {
+                state.remember_catalog_selection();
+                state.load_catalog();
             }
             state.clamp_scroll();
             state.dirty = true;
@@ -1296,12 +1597,25 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
         return;
     }
 
+    if action == Action::ToggleDeepSearch {
+        if let Some(crate::db::browse::View::Search(query)) = state.catalog_view()
+            && let Some(deep) = query.fuzzy_scope()
+        {
+            state.search_deep = !deep;
+            state.refresh_search(false);
+        }
+        return;
+    }
+
     // Text-input mode on Search / Help captures printable chars and Backspace; Esc exits edit mode first.
     if state.is_text_input_active() {
         match action {
             Action::TextChar(ch) => {
                 match state.current_route() {
-                    Route::Search => state.search_query.push(ch),
+                    Route::Search => {
+                        state.search_query.push(ch);
+                        state.refresh_search(true);
+                    }
                     Route::Help => state.help_filter.push(ch),
                     _ => {}
                 }
@@ -1312,6 +1626,10 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             }
             Action::Paste(clean) => {
                 match state.current_route() {
+                    Route::Search if state.live_browse => {
+                        state.search_query.extend(clean.chars().take(256));
+                        state.refresh_search(true);
+                    }
                     Route::Search => state.search_query.push_str(&clean),
                     Route::Help => state.help_filter.push_str(&clean),
                     _ => {}
@@ -1329,6 +1647,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 };
                 if let Some((idx, _)) = field.grapheme_indices(true).next_back() {
                     field.truncate(idx);
+                    state.refresh_search(true);
                     state.current_frame_mut().selected = 0;
                     state.sync_empty_view_state();
                     state.dirty = true;
@@ -1372,7 +1691,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 }
             }
             Action::CycleSearchMode if state.current_route() == Route::Search => {
-                state.search_mode = state.search_mode.next();
+                state.cycle_search_mode();
                 state.dirty = true;
                 return;
             }
@@ -1416,6 +1735,11 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.pop_route();
             }
         }
+        Action::OpenSearch if state.live_browse && state.current_route() == Route::Search => {
+            state.focus = FocusPane::Content;
+            state.search_editing = true;
+            state.dirty = true;
+        }
         Action::OpenSearch => {
             state.push_route(RouteFrame::top_level(Route::Search), effects);
         }
@@ -1426,6 +1750,27 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.push_route(frame, effects);
             }
         }
+        Action::Stop if state.live_browse => state.queue_stop(effects),
+        Action::Stop => state.stop_playback(effects),
+        Action::CycleRepeat if state.live_browse && state.current_route() == Route::Queue => {
+            state.request_queue(Edit::Repeat(state.queue_state.repeat.next()));
+        }
+        Action::Enqueue if state.live_browse && state.focus == FocusPane::Content => {
+            if state.current_route() == Route::Playlists
+                && let Some(pl) = state.collections.lists.get(state.current_frame().selected)
+            {
+                state.request_queue(Edit::Collection(Change::Enqueue(pl.key)));
+            } else if let Some(track) = state.live_track() {
+                state.request_queue(Edit::Append(track));
+            }
+        }
+        Action::TogglePlayPause if state.live_browse => {
+            if state.playing_id.is_some() {
+                effects.push(Effect::TogglePlayback);
+            } else {
+                state.queue_step(false, None);
+            }
+        }
         Action::TogglePlayPause => {
             state.transport = match state.transport {
                 TransportStatus::Playing => TransportStatus::Paused,
@@ -1434,6 +1779,9 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             };
             effects.push(Effect::TogglePlayback);
             state.dirty = true;
+        }
+        Action::NextTrack | Action::PrevTrack if state.live_browse => {
+            state.queue_step(action == Action::PrevTrack, None);
         }
         Action::NextTrack => {
             if state.queue.len() > 1 {
@@ -1473,14 +1821,31 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::SeekForward if state.current_route() == Route::Playing => {
-            state.position_sec = state.position_sec.saturating_add(5).min(state.duration_sec);
+            if !state.live_browse {
+                state.position_sec = state.position_sec.saturating_add(5).min(state.duration_sec);
+            }
             effects.push(Effect::SeekDeltaSec(5));
             state.dirty = true;
         }
         Action::SeekBackward if state.current_route() == Route::Playing => {
-            state.position_sec = state.position_sec.saturating_sub(5);
+            if !state.live_browse {
+                state.position_sec = state.position_sec.saturating_sub(5);
+            }
             effects.push(Effect::SeekDeltaSec(-5));
             state.dirty = true;
+        }
+        Action::OpenContextMenu if state.live_browse && state.live_track().is_some() => {
+            if let Some(track) = state.live_track() {
+                state.modal = Some(ModalState {
+                    kind: ModalKind::AddTrack(track),
+                    title: "Add to playlist".into(),
+                    prompt: "Existing playlist name:".into(),
+                    input: String::new(),
+                    prior_focus: state.focus,
+                    default_cancel: false,
+                });
+                state.dirty = true;
+            }
         }
         Action::OpenContextMenu => {
             let prior_focus = state.focus;
@@ -1507,6 +1872,40 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             }
             state.dirty = true;
         }
+        Action::Rebuild | Action::Detach if state.current_route() == Route::Library => {
+            state.dirty = true;
+            if state.scan_active {
+                state.status_notice = Some("Scan busy. Retry after it finishes.".into());
+                return;
+            }
+            let (kind, title, prompt) = if action == Action::Rebuild {
+                (
+                    ModalKind::Rebuild,
+                    "Rebuild library",
+                    "Type rebuild to reread all roots".into(),
+                )
+            } else if let Some(root) = state.roots.get(state.current_frame().selected) {
+                (
+                    ModalKind::Detach { root_id: root.id },
+                    "Detach root",
+                    format!("Type detach for #{} {}", root.id, root.path),
+                )
+            } else {
+                state.status_notice = Some("No root selected".into());
+                return;
+            };
+            state.modal = Some(ModalState {
+                kind,
+                title: title.into(),
+                prompt,
+                input: String::new(),
+                prior_focus: state.focus,
+                default_cancel: true,
+            });
+        }
+        Action::Scan if state.catalog_view().is_some() => {
+            state.catalog_jump(crate::db::browse::Seek::First, 0);
+        }
         Action::Scan => {
             if matches!(state.current_frame().view_state, ViewState::Error { .. }) {
                 state.current_frame_mut().view_state = ViewState::Ready;
@@ -1530,6 +1929,18 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::CycleSort
+            if matches!(
+                state.catalog_view(),
+                Some(crate::db::browse::View::Tracks(
+                    crate::db::browse::Filter::All | crate::db::browse::Filter::Genre(_),
+                    _
+                ))
+            ) =>
+        {
+            state.track_sort = state.track_sort.toggle();
+            state.catalog_jump(crate::db::browse::Seek::First, 0);
+        }
+        Action::CycleSort
             if state.current_route() == Route::Tracks
                 && state.current_frame().context.supports_track_sort() =>
         {
@@ -1551,8 +1962,78 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::CycleSearchMode if state.current_route() == Route::Search => {
-            state.search_mode = state.search_mode.next();
+            state.cycle_search_mode();
             state.dirty = true;
+        }
+        Action::MoveQueueUp | Action::MoveQueueDown | Action::DeleteItem
+            if state.live_browse && state.open_playlist().is_some() =>
+        {
+            let i = state.current_frame().selected;
+            if let Some(pl) = state.open_playlist()
+                && let Some(row) = pl.entries.get(i)
+            {
+                let change = match action {
+                    Action::DeleteItem => Change::Remove(pl.key, row.id),
+                    Action::MoveQueueDown if i + 1 < pl.entries.len() => {
+                        Change::Move(pl.key, row.id, i + 1)
+                    }
+                    Action::MoveQueueUp if i > 0 => Change::Move(pl.key, row.id, i - 1),
+                    _ => return,
+                };
+                state.request_queue(Edit::Collection(change));
+            }
+        }
+        Action::RenamePlaylist | Action::DeleteItem
+            if state.live_browse && state.current_route() == Route::Playlists =>
+        {
+            if let Some(pl) = state.collections.lists.get(state.current_frame().selected) {
+                let delete = action == Action::DeleteItem;
+                state.modal = Some(ModalState {
+                    kind: if delete {
+                        ModalKind::DeleteList(pl.key)
+                    } else {
+                        ModalKind::RenameList(pl.key)
+                    },
+                    title: if delete {
+                        "Delete playlist"
+                    } else {
+                        "Rename playlist"
+                    }
+                    .into(),
+                    prompt: if delete {
+                        format!("Type delete to remove '{}'", pl.name)
+                    } else {
+                        "New name:".into()
+                    },
+                    input: if delete {
+                        String::new()
+                    } else {
+                        pl.name.clone()
+                    },
+                    prior_focus: state.focus,
+                    default_cancel: delete,
+                });
+                state.dirty = true;
+            }
+        }
+        Action::MoveQueueUp | Action::MoveQueueDown | Action::DeleteItem
+            if state.live_browse && state.current_route() == Route::Queue =>
+        {
+            let sel = state.current_frame().selected;
+            if let Some(item) = state.queue.get(sel) {
+                if action == Action::DeleteItem {
+                    state.request_queue(Edit::Remove(item.id));
+                } else {
+                    let other = if action == Action::MoveQueueUp {
+                        sel.checked_sub(1)
+                    } else {
+                        Some(sel + 1)
+                    };
+                    if let Some(row) = other.and_then(|i| state.queue.get(i)) {
+                        state.request_queue(Edit::Swap(item.id, row.id));
+                    }
+                }
+            }
         }
         Action::MoveQueueUp if state.current_route() == Route::Queue => {
             let sel = state.current_frame().selected;
@@ -1618,6 +2099,12 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                     default_cancel: false,
                 });
                 state.dirty = true;
+            }
+        }
+        Action::ToggleFavorite if state.live_browse => {
+            if let Some(track) = state.live_track() {
+                let add = !state.collections.favorites.iter().any(|f| f.track == track);
+                state.request_queue(Edit::Collection(Change::Favorite(track, add)));
             }
         }
         Action::ToggleFavorite => {
@@ -1693,12 +2180,50 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
                 state.focus = modal.prior_focus;
                 let trimmed = modal.input.trim().to_string();
                 match modal.kind {
+                    ModalKind::Rebuild if trimmed == "rebuild" && !state.scan_active => {
+                        state.scan_active = true;
+                        state.status_notice = Some("Rebuilding library…".into());
+                        effects.push(Effect::Rebuild);
+                    }
+                    ModalKind::Detach { root_id }
+                        if trimmed == "detach"
+                            && !state.scan_active
+                            && state.roots.iter().any(|root| root.id == root_id) =>
+                    {
+                        state.scan_active = true;
+                        effects.push(Effect::Detach(root_id));
+                    }
+                    ModalKind::Rebuild | ModalKind::Detach { .. } => {
+                        state.status_notice = Some("Library change cancelled".into());
+                    }
                     ModalKind::AddRoot if state.scan_active => {
                         state.status_notice = Some("Scan busy. Retry after it finishes.".into());
                     }
                     ModalKind::AddRoot if !trimmed.is_empty() => {
                         state.scan_active = true;
                         effects.push(Effect::StartScan(Some(modal.input)));
+                    }
+                    ModalKind::NewPlaylist if state.live_browse => {
+                        state.request_queue(Edit::Collection(Change::Create(trimmed)))
+                    }
+                    ModalKind::RenameList(k) => {
+                        state.request_queue(Edit::Collection(Change::Rename(k, trimmed)))
+                    }
+                    ModalKind::DeleteList(k) if trimmed == "delete" => {
+                        state.request_queue(Edit::Collection(Change::Delete(k)))
+                    }
+                    ModalKind::AddTrack(track) => {
+                        if let Some(pl) = state
+                            .collections
+                            .lists
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
+                        {
+                            state.request_queue(Edit::Collection(Change::Add(pl.key, track)));
+                        } else {
+                            state.status_notice =
+                                Some("Playlist not found. Create it in Playlists with n.".into());
+                        }
                     }
                     ModalKind::NewPlaylist if !trimmed.is_empty() => {
                         state.playlists.push(MockPlaylist {
@@ -1750,6 +2275,47 @@ fn move_selection(state: &mut AppState, delta: isize, effects: &mut Vec<Effect>)
             }
             let max = len - 1;
             let cur = state.current_frame().selected;
+            let target = cur as isize + delta;
+            if let Some(pages) = &state.catalog_pages {
+                let edge = if target < 0 {
+                    pages
+                        .previous
+                        .as_ref()
+                        .filter(|(_, p)| !p.rows.is_empty())
+                        .map(|(seek, p)| {
+                            (
+                                seek.clone(),
+                                p.clone(),
+                                p.rows.len().saturating_sub(target.unsigned_abs()),
+                            )
+                        })
+                } else if target > max as isize {
+                    pages
+                        .next
+                        .as_ref()
+                        .filter(|(_, p)| !p.rows.is_empty())
+                        .map(|(seek, p)| {
+                            (
+                                seek.clone(),
+                                p.clone(),
+                                (target as usize - len).min(p.rows.len() - 1),
+                            )
+                        })
+                } else {
+                    None
+                };
+                if let Some((seek, page, selected)) = edge {
+                    state.catalog_jump(seek, selected);
+                    state.current_frame_mut().view_state = ViewState::Ready;
+                    state.catalog_pages = Some(crate::db::browse::Pages {
+                        current: page,
+                        previous: None,
+                        next: None,
+                    });
+                    state.clamp_scroll();
+                    return;
+                }
+            }
             let next = (cur as isize + delta).clamp(0, max as isize) as usize;
             if next != cur {
                 state.current_frame_mut().selected = next;
@@ -1773,6 +2339,15 @@ fn jump_selection(state: &mut AppState, to_first: bool, effects: &mut Vec<Effect
             }
         }
         FocusPane::Content => {
+            if state.catalog_view().is_some() {
+                use crate::db::browse::Seek;
+                if to_first {
+                    state.catalog_jump(Seek::First, 0);
+                } else {
+                    state.catalog_jump(Seek::Last, usize::MAX);
+                }
+                return;
+            }
             let len = state.active_list_len();
             if len == 0 {
                 return;
@@ -1789,6 +2364,24 @@ fn jump_selection(state: &mut AppState, to_first: bool, effects: &mut Vec<Effect
     }
 }
 
+impl AppState {
+    pub(crate) fn stop_playback(&mut self, effects: &mut Vec<Effect>) {
+        self.playing_id = None;
+        for item in &mut self.queue {
+            item.state = "Queued";
+        }
+        self.position_sec = 0;
+        self.duration_sec = 0;
+        self.current_title = "No track".into();
+        self.current_artist.clear();
+        self.current_album.clear();
+        self.signal.clear();
+        self.transport = TransportStatus::Idle;
+        effects.push(Effect::Stop);
+        self.dirty = true;
+    }
+}
+
 fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
     if state.focus == FocusPane::Nav {
         state.focus = FocusPane::Content;
@@ -1801,11 +2394,69 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         return;
     }
 
+    if state.catalog_view().is_some() {
+        use crate::db::browse::View;
+        let selected = state.current_frame().selected;
+        if let Some(page) = &state.catalog_pages
+            && let Some(id) = page.current.rows.get(selected).and_then(|r| r.track_id())
+        {
+            state.request_queue(Edit::Start(id));
+            return;
+        }
+        if let Some(row) = state
+            .catalog_pages
+            .as_ref()
+            .and_then(|p| p.current.rows.get(selected))
+            .cloned()
+            && let Some(view) = row.drill
+        {
+            state.current_frame_mut().bookmark = Some(row.cursor);
+            let route = match view {
+                View::Albums(_) => Route::Albums,
+                View::Tracks(..) => Route::Tracks,
+                View::Folder(..) => Route::Folders,
+                _ => return,
+            };
+            let mut next = RouteFrame::top_level(route);
+            next.catalog = Some(view);
+            state.push_route(next, effects);
+        }
+        return;
+    }
     let frame = state.current_frame().clone();
+    if state.live_browse && frame.route == Route::Playlists {
+        if let Some(pl) = state.collections.lists.get(frame.selected) {
+            let mut next = RouteFrame::top_level(Route::Tracks);
+            next.context = RouteContext::PlaylistEntries {
+                id: Some(pl.key.0),
+                playlist: pl.name.clone(),
+            };
+            state.push_route(next, effects);
+        }
+        return;
+    }
+    if state.live_browse
+        && (frame.route == Route::Favorites
+            || matches!(frame.context, RouteContext::PlaylistEntries { .. }))
+    {
+        if let Some(track) = state.live_track() {
+            state.request_queue(Edit::Start(track));
+        }
+        return;
+    }
+    if state.live_browse && frame.route == Route::Queue {
+        if let Some(item) = state.queue.get(frame.selected) {
+            state.request_queue(Edit::Select(Some(item.id)));
+        }
+        return;
+    }
     match (frame.route, &frame.context) {
         (Route::Library, _) => {
             if let Some(root) = state.roots.get(frame.selected).cloned() {
                 let mut next = RouteFrame::top_level(Route::Folders);
+                if state.live_browse {
+                    next.catalog = Some(crate::db::browse::View::Folder(root.id, vec![]));
+                }
                 next.context = RouteContext::FolderPath {
                     path: root.path.clone(),
                     offline: !root.online,
@@ -1879,7 +2530,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         (Route::Playlists, _) => {
             if let Some(pl) = state.playlists.get(frame.selected).cloned() {
                 let mut next = RouteFrame::top_level(Route::Tracks);
-                next.context = RouteContext::PlaylistEntries { playlist: pl.name };
+                next.context = RouteContext::PlaylistEntries {
+                    playlist: pl.name,
+                    id: None,
+                };
                 state.push_route(next, effects);
             }
         }
@@ -1910,6 +2564,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         }
         (Route::Devices, _) => {
             if let Some(dev) = state.devices.get(frame.selected).cloned() {
+                if state.live_browse {
+                    effects.push(Effect::SelectDevice { name: dev.id });
+                    return;
+                }
                 if dev.available {
                     state.active_device = dev.name.clone();
                     state.current_frame_mut().view_state = ViewState::Ready;
@@ -1957,6 +2615,11 @@ fn start_mock_playback(
     artist: String,
     effects: &mut Vec<Effect>,
 ) {
+    if state.live_browse {
+        state.status_notice = Some("Choose a catalog track to play".into());
+        state.dirty = true;
+        return;
+    }
     state.current_title = title.clone();
     state.current_artist = artist.clone();
     state.transport = TransportStatus::Playing;

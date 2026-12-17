@@ -1,11 +1,68 @@
 # TermFi Implementation Progress
 
+**TF-06.1 (2026-12-17)** — The [persistent queue](AUDIO_ENGINE.md#tf-061-persistent-queue) restores the selected entry paused. Duplicate entries, reorder, removal, repeat and finite skipping passed automated and native queue checks. TF-06.2 is next for collections. Active-playback USB disconnect remains unverified.
+
 ## Current Status
 
 - **Current phase** — Phase 3 in progress.
 - **Last completed task** — `TF-03.4` · Reconcile file identity. Independent review passed 2026-12-15.
-- **Next planned task** — `TF-03.5` · Monitor and rebuild.
+- **Next planned task** — `TF-03.5` · Monitor and rebuild. Implemented and independently reviewed. Removable-root smoke remains pending.
+- **Phase 4 work in progress** — TF-04.1 catalog browsing proceeded while the TF-03.5 physical USB test was deferred. Its prerequisites are TF-03.2 and TF-01.2.
+- **TF-04.2 and TF-04.3** — Exact, Thai and fuzzy search use the live catalog reader. The TF-03.5 physical gate remains open.
+- **TF-05.1** — Producer blocks and source-frame seeking are available through the read-only decode diagnostic.
 - **Engineering support (2026-12-12)** — [Windows Codex harness](HARNESS.md) added at the TF-02.2 baseline. Hook and synthetic audio qualification do not advance product phase approval.
+
+## TF-05.1 decode to producer blocks
+
+Codex implemented this task in the single-agent harness. The decoder runs on a dedicated worker and preserves sample storage, integer precision and channel order in blocks of up to 1,024 source frames. Verified tagged and untagged WAV, FLAC, ALAC, MP3, MP4 AAC-LC, ADTS AAC-LC and Vorbis. Opus returned an explicit index-only error. Test vectors check 24-bit stereo ordering and low bits in WAV, FLAC and ALAC, float bit patterns, multi-track selection, truncated input and seek/discard. AAC and Vorbis trim differences are recorded in [DECISIONS.md](DECISIONS.md).
+
+Native Windows x64 MSVC uses rustc 1.100.1 (20ddd0171), Cargo 1.100.1 (3acc79c0c) and Windows SDK 10.0.26100.0. This task adds no crate dependencies or features. Symphonia 0.6.1 keeps mp3, flac, wav, pcm, aac, isomp4, alac, ogg, vorbis and all-meta enabled. Physical shared output belongs to TF-05.3. The TF-03.5 USB smoke remains deferred.
+
+Format, Cargo check, strict Clippy, 109 binary tests, 5 audio contract tests, 17 CLI tests, release build and portable smoke passed. The release executable decoded the 24-bit FLAC reference from frame 125 and returned 355 frames with PCM CRC32 `01f49b2c`. SHA-256 of the executable is `0ad151a2b6244cb66f6b9e18de1318db32a996436dd784a88013bea817140951`.
+
+## TF-04.3 fuzzy search
+
+Pi proposed a candidate-gathering query and a top-100 heap. Codex corrected the gram count and heap ordering, added nucleo scoring and integrated Fuzzy mode and F3 into Search. The SQLite union merges ordered FTS hit IDs and deduplicates the two sources. The candidate heap holds at most 512 IDs. The full search streams catalog rows into a heap limited to 100 results. Equal scores use ascending track ID.
+
+The tests cover 100,000 tracks, candidate and result limits, ties, Thai marks, transpositions, long fields, interrupted full search and F3 navigation. Native target is Windows x64 MSVC with stable Rust 1.100.1 and Windows SDK 10.0.26100.0. TF-04.3 adds nucleo-matcher 0.3.1 with default features and locks memchr 2.8.4 as a transitive dependency.
+
+For the 100,000-track in-memory tie fixture, the candidate query and first two result pages took about 16 ms. The full-track query took about 312 ms. These are single debug-build samples for the query worker and exclude debounce and terminal rendering.
+
+Format, all-target check, strict Clippy, 108 binary tests, 5 audio contract tests, 13 CLI tests, release build and portable smoke passed.
+
+## TF-04.2 exact and Thai search
+
+Pi proposed the ranked FTS query through the live budget gateway. Codex kept the literal escaping and keyset approach, corrected the incomplete SQL, and integrated the short-query scan, recent history, Search screen and cancellation.
+
+Tests cover literal operators, Unicode normalization, Thai combining marks, recent history, retired rows, catalog retagging, SQLite interruption and replacement of stale results. On an in-memory 100,000-track corpus the current and adjacent SQL pages took about 71–84 ms for one- and two-scalar Thai queries, 3.35 ms for Thai trigram and 1.81 ms for the word prefix. These timings exclude debounce, terminal paint and hardware IME. A separate SQLite 3.53.4 plan probe found FTS virtual table searches with temporary sorting for ranked ties, and an integer primary-key range for short-page continuation.
+
+The native target is Windows x64 MSVC with Rust 1.100.1 and Windows SDK 10.0.26100.0. The existing rusqlite 0.43.0 dependency now enables `hooks` alongside `bundled` and `backup` for statement cancellation.
+
+Formatting, all-target Cargo check, strict Clippy, 104 binary tests, 5 audio contract tests, 13 CLI tests, release build and portable smoke all passed. The TF-03.5 USB smoke remains deferred.
+
+## TF-04.1 catalog paging
+
+Pi proposed the query patch through the existing DeepSeek budget gateway. Codex found incomplete query coverage and cursors that could cross filters. The integrated version uses typed, view-specific cursors, 80-row keyset pages and a dedicated read-only worker. Artists drill into albums, albums and genres into tracks, and folders retain their original path bytes. The reader fetches adjacent pages in the same snapshot and the UI drops stale replies and restores the selected parent row after Back.
+
+The 100,000-row fixture checks the title keyset index and reversibility with duplicate titles. The tests also cover offline folders, missing and retired tracks, null disc and track values, and a rendered navigation snapshot. The sort that joins albums can use a temporary SQLite sort. No latency claim was made for that sort.
+
+Native verification used stable Rust 1.100.1 (20ddd0171), Cargo 1.100.1 (3acc79c0c) and Windows SDK 10.0.26100.0 on x86_64-pc-windows-msvc. TF-04.1 adds no dependencies or crate features.
+
+Format, Cargo check, strict Clippy, 99 binary tests, 5 audio contract tests, 13 CLI tests, release build and two portable launches passed.
+
+## TF-03.5 verification, 2026-12-15
+
+Notify 9.0.0 with default features feeds a coalesced dirty or lost signal to the coordinator. Library supports confirmed full rebuild and detach. The independent review found a potential feedback loop from catalog writes and a missed reconciliation after detach. Overlapping catalog roots now use periodic scans and remaining roots reconcile after watch installation. Follow-up review found no further Rust blocker.
+
+| Native Windows x64 MSVC check | Result |
+|---|---|
+| Stable rustc 1.100.1 (20ddd0171), Cargo 1.100.1 (3acc79c0c), Windows SDK 10.0.26100.0 | Default project features, Notify 9.0.0 and notify-types 2.3.1, other direct crate features unchanged |
+| Format, all-target check and Clippy with warnings denied | Passed |
+| Locked tests and all-target rerun | 95 binary, 5 synthetic audio, 13 CLI passed per run |
+| Watch and recovery | Real Windows notification in an owned temporary root, simulated storm and watch loss, overlapping portable data, surviving roots after detach, reused path rejection, cancellation, interrupted scan recovery, both FTS indexes and user references passed |
+| Release | Optimized build and two portable launches passed. Executable SHA-256 `a31ffb270842781ae51a2c80e0f938e53e3559866517ef6b347d9a50f6b1c8e3` |
+
+No removable volume was available. Before closing Phase 3, use an owned synthetic root on a removable volume, unplug during a pass, verify offline state and retained history, test another volume at the same letter, then reconnect the original and confirm reconciliation. Record volume identity, filesystem, adapter and driver. A local directory swap does not establish physical unplug behavior.
 
 ## TF-03.4 verification, 2026-12-15
 

@@ -1,5 +1,20 @@
 # Verification and release evidence
 
+## TF-06.2 collections · 2026-12-17
+
+`collections_keyboard_reopen_and_revision_conflict` passed on rustc 1.100.1
+(20ddd0171, x86_64-pc-windows-msvc), Windows SDK 10.0.26100.0. The locked build used
+rusqlite with default, bundled, backup and hooks, Ratatui with crossterm_0_29
+and Crossterm with defaults. No dependencies changed.
+
+The keyboard test reopened a temporary catalog with same-title tracks in order
+73, 42, 73 and only track 73 favorited. Enqueuing preserved both copies.
+Blank and duplicate names were rejected. A stale delete reloaded the playlist
+before a fresh confirmation succeeded. The full Rust suite passed 152 tests
+with three hardware tests ignored. Attached console restoration passed separately.
+
+## Verification matrix
+
 Use deterministic pure Rust tests first, temp-directory SQLite integration tests second and native Windows device tests for platform promises. No internet or external test service during runs. Generate tiny synthetic PCM/metadata locally or check in short redistributable fixtures with provenance, expected PCM hashes, trim lengths and license. Mark physical-hardware tests explicitly and record a manual result.
 
 | Suite | Stimulus | Required observation |

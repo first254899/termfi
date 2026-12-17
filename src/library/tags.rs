@@ -1,8 +1,6 @@
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::Path;
-use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
 use lofty::config::{GlobalOptions, ParseOptions, apply_global_options};
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -10,10 +8,7 @@ use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::audio::probe::{Limited, Stream};
-
-// Allow tag framing and base64 expansion around a 4 MiB picture.
-const TAG_LIMIT: usize = 6 << 20;
+use crate::audio::probe::{Limited, Stream, TAG_LIMIT, open_file};
 
 pub(crate) fn key(value: &str) -> String {
     value
@@ -100,32 +95,9 @@ fn fields(tags: &[&Tag]) -> super::Result<Media> {
     })
 }
 
-fn header(file: &mut File) -> super::Result<u64> {
-    let mut h = [0; 10];
-    file.read_exact(&mut h)?;
-    let mut offset = 0;
-    if h.starts_with(b"ID3") {
-        let size = h[6..].iter().fold(0usize, |n, b| (n << 7) | *b as usize);
-        if size > TAG_LIMIT || h[6..].iter().any(|b| *b >= 128) {
-            return Err("Invalid or oversized ID3".into());
-        }
-        if size as u64 + 10 > file.metadata()?.len() {
-            return Err("Truncated ID3".into());
-        }
-        offset = size as u64 + 10;
-    }
-    file.rewind()?;
-    Ok(offset)
-}
-
 pub(super) fn open(path: &Path) -> super::Result<(File, u64)> {
     apply_global_options(GlobalOptions::new().allocation_limit(TAG_LIMIT));
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
-    let offset = header(&mut file)?;
-    Ok((file, offset))
+    Ok(open_file(path)?)
 }
 
 pub(super) fn read(path: &Path) -> super::Result<Media> {

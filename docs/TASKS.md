@@ -152,6 +152,8 @@ Take one task at a time. Paths below are relative to the repository; braces enum
 
 ### TF-03.5 · Monitor and rebuild
 
+Implementation and independent review completed on 2026-12-15. [Automated and native local checks passed](PROGRESS.md#tf-035-verification-2026-12-15). The physical removable-root smoke remains open.
+
 - **Objective.** Monitor and rebuild.
 - **Dependencies.** TF-03.3, TF-03.4.
 - **Files.** `src/library/{watch,scan}.rs`, `src/ui/screens.rs`.

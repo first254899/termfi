@@ -1,4 +1,6 @@
+pub(crate) mod browse;
 pub mod migrate;
+pub(crate) mod search;
 pub mod writer;
 
 use std::error::Error;

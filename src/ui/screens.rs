@@ -160,7 +160,10 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
         RouteContext::AlbumTracks { album, artist } => format!("{album} · {artist}"),
         RouteContext::GenreTracks { genre } => format!("Genre · {genre}"),
         RouteContext::FolderPath { path, .. } => format!("Folders · {path}"),
-        RouteContext::PlaylistEntries { playlist } => format!("Playlist · {playlist}"),
+        RouteContext::PlaylistEntries { playlist, .. } => format!(
+            "Playlist · {}",
+            super::layout::sanitize_terminal_text(playlist)
+        ),
     };
     let title = if focused {
         format!("{base_title}*")
@@ -189,7 +192,30 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
     let max_w = inner.width as usize;
     let max_rows = inner.height as usize;
 
+    let live_search = state.live_browse && current.route == Route::Search;
     match &current.view_state {
+        ViewState::Loading { .. } | ViewState::Error { .. } | ViewState::Empty { .. }
+            if live_search =>
+        {
+            let status = match &current.view_state {
+                ViewState::Loading { message } => message.as_str(),
+                ViewState::Error { reason, .. } => reason.as_str(),
+                ViewState::Empty { .. } if state.search_query.trim().is_empty() => {
+                    "Type a query to search the catalog"
+                }
+                ViewState::Empty { .. } if matches!(state.catalog_view(), Some(crate::db::browse::View::Search(q)) if q.fuzzy_scope() == Some(false)) => {
+                    "No candidates matched. F3: search all tracks"
+                }
+                _ => "No matches",
+            };
+            let lines = [
+                search_header(state),
+                super::layout::sanitize_terminal_text(status),
+            ]
+            .map(|line| Line::from(truncate_to_width(&line, max_w)));
+            frame.render_widget(Paragraph::new(lines.to_vec()), inner);
+            return;
+        }
         ViewState::Loading { message } => {
             let lines = vec![
                 Line::from(Span::styled(
@@ -278,12 +304,101 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn search_header(state: &AppState) -> String {
+    let cursor = if state.search_editing { "_" } else { "" };
+    let query = super::layout::sanitize_terminal_text(&state.search_query);
+    let mode = match state.catalog_view() {
+        Some(crate::db::browse::View::Search(q)) => match q.fuzzy_scope() {
+            Some(false) => "Fuzzy · candidate-limited",
+            Some(true) => "Fuzzy · all tracks",
+            None => state.search_mode.label(),
+        },
+        _ => state.search_mode.label(),
+    };
+    format!("{mode}   Find: {query}{cursor}")
+}
+
 fn build_route_rows(
     state: &AppState,
     max_w: usize,
 ) -> (Option<String>, Vec<String>, Option<String>) {
     let wide_cols = max_w >= 46;
     let current = state.current_frame();
+    if state.live_browse {
+        use super::layout::sanitize_terminal_text as clean;
+        match current.route {
+            Route::Playlists => {
+                return (
+                    Some("Collections · Entries".into()),
+                    state
+                        .collections
+                        .lists
+                        .iter()
+                        .map(|p| format!("{} · {}", clean(&p.name), p.entries.len()))
+                        .collect(),
+                    Some("n: new  e: rename  Del: delete  E: enqueue".into()),
+                );
+            }
+            Route::Favorites => {
+                return (
+                    Some("Saved tracks · Added".into()),
+                    state
+                        .collections
+                        .favorites
+                        .iter()
+                        .map(|f| clean(&f.title))
+                        .collect(),
+                    Some("f: remove  a: add to playlist  e: enqueue".into()),
+                );
+            }
+            _ if matches!(current.context, RouteContext::PlaylistEntries { .. }) => {
+                return (
+                    Some("Playlist order".into()),
+                    state.open_playlist().map_or_else(Vec::new, |p| {
+                        p.entries.iter().map(|e| clean(&e.title)).collect()
+                    }),
+                    Some("J/K: move  Del: remove  e: enqueue  f: favorite".into()),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(view) = state.catalog_view() {
+        let rows = state.catalog_pages.as_ref().map_or_else(Vec::new, |pages| {
+            pages
+                .current
+                .rows
+                .iter()
+                .map(|row| super::layout::sanitize_terminal_text(&row.label))
+                .collect()
+        });
+        let footer = match view {
+            crate::db::browse::View::Search(q) if q.fuzzy_scope() == Some(false) => {
+                "[/] Edit   F2: mode   F3: search all tracks"
+            }
+            crate::db::browse::View::Search(q) if q.fuzzy_scope() == Some(true) => {
+                "[/] Edit   F2: mode   F3: return to candidates"
+            }
+            crate::db::browse::View::Search(_) => "[/] Edit   F2: mode   PgUp/PgDn: browse",
+            crate::db::browse::View::Tracks(crate::db::browse::Filter::Album(_), _) => {
+                "Disc/track order"
+            }
+            crate::db::browse::View::Tracks(..) => {
+                "Enter: play  e: enqueue  a: playlist  f: favorite  [s] Sort"
+            }
+            _ => "Enter: open   PgUp/PgDn: browse",
+        };
+        return (
+            Some(if current.route == Route::Search {
+                search_header(state)
+            } else {
+                current.route.title().into()
+            }),
+            rows,
+            Some(footer.into()),
+        );
+    }
 
     match (current.route, &current.context) {
         (Route::Library, _) => {
@@ -304,7 +419,7 @@ fn build_route_rows(
                     }
                 })
                 .collect();
-            let ftr = "[a] Add root     [r] Scan all    [c] Cancel".to_string();
+            let ftr = "[a] Add  [r] Scan  [c] Cancel  [R] Rebuild  [D] Detach".to_string();
             (Some(hdr), rows, Some(ftr))
         }
         (Route::Tracks, ctx) => {
@@ -469,6 +584,13 @@ fn build_route_rows(
                 ".".repeat(progress_slots.saturating_sub(filled)),
                 format_mmss(state.duration_sec)
             );
+            if state.live_browse {
+                return (
+                    Some(hdr),
+                    vec![state.signal.clone(), state.active_device.clone(), bar],
+                    Some("Left/Right: seek 5s   Space: play/pause   x: stop".into()),
+                );
+            }
             let rows = vec![
                 "FLAC  44.1 kHz  24 bit  stereo".to_string(),
                 format!("Shared -> 48 kHz float   {}", state.active_device),
@@ -481,7 +603,17 @@ fn build_route_rows(
             )
         }
         (Route::Queue, _) => {
-            let hdr = if wide_cols {
+            let hdr = if state.live_browse {
+                format!(
+                    "Repeat: {}   {}",
+                    state.queue_state.repeat.label(),
+                    if state.queue_state.pending.is_some() {
+                        "Saving…"
+                    } else {
+                        "r: change"
+                    }
+                )
+            } else if wide_cols {
                 "#    Title                     State".to_string()
             } else {
                 "#    Title".to_string()
@@ -491,6 +623,14 @@ fn build_route_rows(
                 .iter()
                 .enumerate()
                 .map(|(idx, q)| {
+                    if state.live_browse {
+                        let mark = if Some(q.id) == state.playing_id {
+                            state.transport.label()
+                        } else {
+                            ""
+                        };
+                        return format!("{:02} {mark} {}", idx + 1, q.title);
+                    }
                     if wide_cols {
                         format!("{:02}   {:<24} {}", idx + 1, q.title, q.state)
                     } else {
@@ -501,7 +641,14 @@ fn build_route_rows(
             (
                 Some(hdr),
                 rows,
-                Some("Shift+K/J: move    Del: remove".to_string()),
+                Some(
+                    if state.live_browse {
+                        "Enter: play   e: append   K/J: move   Del: remove"
+                    } else {
+                        "Shift+K/J: move    Del: remove"
+                    }
+                    .to_string(),
+                ),
             )
         }
         (Route::Playlists, _) => {
@@ -605,7 +752,9 @@ fn build_route_rows(
                 .devices
                 .iter()
                 .map(|d| {
-                    let star = if d.name == state.active_device {
+                    let star = if (state.live_browse && d.id == state.device_id)
+                        || (!state.live_browse && d.name == state.active_device)
+                    {
                         "* "
                     } else {
                         "  "

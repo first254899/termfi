@@ -44,7 +44,7 @@ pub(crate) fn reparse(meta: &fs::Metadata) -> bool {
 }
 
 // The first eight bytes identify the volume. The rest identify the opened object.
-fn inspect(path: &Path) -> io::Result<([u8; 24], fs::Metadata)> {
+pub(crate) fn inspect(path: &Path) -> io::Result<([u8; 24], fs::Metadata)> {
     let file = File::options()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -97,6 +97,36 @@ pub(super) struct Root {
     key: Vec<u8>,
 }
 
+impl Root {
+    pub(super) fn valid(&self) -> bool {
+        identity::root_accessible(&self.path, &self.key)
+    }
+
+    pub(super) fn covers(&self, path: &Path) -> bool {
+        contains(path, &self.key).unwrap_or(true)
+    }
+
+    pub(super) fn is_within(&self, path: &Path) -> bool {
+        match inspect(path) {
+            Ok((key, _)) => contains(&self.path, &key).unwrap_or(true),
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        }
+    }
+}
+
+pub(super) fn detach(writer: &CatalogWriter, id: i64) -> Result<()> {
+    write(writer, move |tx| {
+        if tx.execute(
+            "UPDATE roots SET state='detached' WHERE id=? AND state!='detached'",
+            [id],
+        )? != 1
+        {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    })
+}
+
 pub(super) fn roots(db: &Connection) -> Result<Vec<Root>> {
     let mut query =
         db.prepare("SELECT id,path,volume FROM roots WHERE state!='detached' ORDER BY id")?;
@@ -136,7 +166,9 @@ pub(super) fn add(writer: &CatalogWriter, db: &Connection, path: PathBuf) -> Res
     let label = path.display().to_string();
     let id = write(writer, move |tx| {
         tx.query_row(
-            "INSERT INTO roots(path,volume,label,state) VALUES(?,?,?,'online') RETURNING id",
+            "INSERT INTO roots(path,volume,label,state) VALUES(?,?,?,'online')
+             ON CONFLICT(path) DO UPDATE SET state='online'
+             WHERE roots.state='detached' AND roots.volume=excluded.volume RETURNING id",
             params![bytes, key.as_slice(), label],
             |r| r.get(0),
         )
@@ -227,6 +259,7 @@ impl Observation {
 struct Pass {
     root: i64,
     generation: i64,
+    rebuild: bool,
 }
 
 impl Pass {
@@ -282,6 +315,7 @@ impl Pass {
             )
             .optional()?;
         if let Some((old_digest, art_key, compatible, same_stat, ready)) = same
+            && !self.rebuild
             && compatible
             && same_stat
             && ready
@@ -530,7 +564,7 @@ impl Scanner<'_> {
         metadata: impl Fn(&walkdir::DirEntry) -> io::Result<fs::Metadata>,
     ) -> Result<(bool, String)> {
         write(self.writer, crate::db::writer::clear_identity_stage_all)?;
-        let pending = self.enumerate(root, metadata)?;
+        let pending = self.enumerate(root, metadata, false)?;
         self.finish(root, pending)
     }
 
@@ -569,11 +603,11 @@ impl Scanner<'_> {
         &self,
         root: &Root,
         metadata: impl Fn(&walkdir::DirEntry) -> io::Result<fs::Metadata>,
+        rebuild: bool,
     ) -> Result<Pending> {
         let id = root.id;
         let started = Instant::now();
-        let valid = || directory(&root.path).is_ok_and(|key| key.as_slice() == root.key);
-        if !valid() {
+        if !root.valid() {
             write(self.writer, move |tx| {
                 tx.execute(
                     "UPDATE roots SET state='offline' WHERE id=? AND state!='detached'",
@@ -600,6 +634,7 @@ impl Scanner<'_> {
         let pass = Pass {
             root: id,
             generation,
+            rebuild,
         };
         let mut counts = Counts::default();
         let report = |c: &Counts, state: &str| c.report(id, state, started);
@@ -697,6 +732,7 @@ impl Scanner<'_> {
         let Pass {
             root: id,
             generation,
+            ..
         } = pass;
         let absent = if counts.errors == 0 {
             self.confirmed_absent(id, generation)?

@@ -101,6 +101,281 @@ fn cli_help_and_unknown_flag_behavior() {
     assert!(stderr.contains("--not-a-flag"), "stderr={stderr}");
 }
 
+fn wav_bytes(data: &[u8], channels: u16, bits: u16, float: bool) -> Vec<u8> {
+    let align = channels * (bits / 8);
+    let length = u32::try_from(data.len()).unwrap();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + length).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0");
+    wav.extend(if float { 3u16 } else { 1u16 }.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend((48_000 * u32::from(align)).to_le_bytes());
+    wav.extend(align.to_le_bytes());
+    wav.extend(bits.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(length.to_le_bytes());
+    wav.extend(data);
+    wav
+}
+
+#[test]
+fn missing_pinned_output_never_falls_back() {
+    let tmp = TempDir::new("missing_output");
+    let exe = tmp.path.join("termfi.exe");
+    fs::copy(env!("CARGO_BIN_EXE_termfi"), &exe).unwrap();
+    let run = Command::new(exe)
+        .args([
+            "--portable",
+            "--play-shared",
+            "absent.wav",
+            "--output",
+            "wasapi:missing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("Pinned WASAPI output unavailable"));
+    assert!(!tmp.path.join("data/shared-output.txt").exists());
+}
+
+#[test]
+#[ignore = "plays a quiet 440 Hz tone through a named WASAPI endpoint"]
+fn native_shared_speakers() {
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let tmp = TempDir::new("shared");
+    let exe = tmp.path.join("termfi.exe");
+    fs::copy(env!("CARGO_BIN_EXE_termfi"), &exe).unwrap();
+    let path = tmp.path.join("tone.wav");
+    let pcm: Vec<_> = (0..44100)
+        .flat_map(|i| {
+            ((2000. * (std::f32::consts::TAU * 440. * i as f32 / 44100.).sin()) as i16)
+                .to_le_bytes()
+        })
+        .collect();
+    let mut wav = wav_bytes(&pcm, 1, 16, false);
+    wav[24..28].copy_from_slice(&44100u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&88200u32.to_le_bytes());
+    fs::write(&path, &wav).unwrap();
+    for selection in [Some(id.as_str()), None, Some("default")] {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--portable", "--volume", "10", "--play-shared"])
+            .arg(&path);
+        if let Some(value) = selection {
+            cmd.args(["--output", value]);
+        }
+        let start = std::time::Instant::now();
+        let run = cmd.output().unwrap();
+        let elapsed = start.elapsed();
+        let status = String::from_utf8_lossy(&run.stdout);
+        println!("{elapsed:?} {status}");
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(status.contains("Shared | 44100 Hz") && status.contains(", 0 underruns"));
+        assert!(status.contains("estimated source frame 44100"));
+        assert!(elapsed.as_millis() >= 950);
+        if selection != Some("default") {
+            assert!(status.contains(&id));
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), wav);
+}
+
+#[test]
+fn cli_decode_seek_retains_stereo_channels_and_integer_precision() {
+    let tmp = TempDir::new("decode_precision");
+    let media = tmp.path.join("เสียง 24.bin");
+    let pcm: Vec<_> = (0..4267_i32)
+        .flat_map(|i| [-8_388_608 + i, 8_388_607 - i])
+        .flat_map(|sample| sample.to_le_bytes().into_iter().take(3))
+        .collect();
+    fs::write(&media, wav_bytes(&pcm, 2, 24, false)).unwrap();
+    for start in [0, 1025, 4097] {
+        let output = Command::new(env!("CARGO_BIN_EXE_termfi"))
+            .current_dir(&tmp.path)
+            .arg("--decode-check")
+            .arg(&media)
+            .args(["--seek-frame", &start.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("48000 Hz, 2 channels") && stdout.contains("valid bits Some(24)"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("start frame {start}, {} frames", 4267 - start)),
+            "{stdout}"
+        );
+        let suffix = &pcm[start * 6..];
+        assert!(
+            stdout.contains(&format!("PCM CRC32 {:08x}", crc32fast::hash(suffix))),
+            "{stdout}"
+        );
+    }
+    assert!(!tmp.path.join("data").exists());
+    let bad = Command::new(env!("CARGO_BIN_EXE_termfi"))
+        .arg("--decode-check")
+        .arg(&media)
+        .args(["--seek-frame", "4268"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("beyond the end"));
+}
+
+#[test]
+fn cli_decode_float_preserves_bits_and_reports_truncated_media() {
+    let tmp = TempDir::new("decode_truncated");
+    let file = tmp.path.join("float.bin");
+    let pcm: Vec<_> = [0x8000_0000u32, 0x0000_0001, 0xbf80_0000, 0x3f00_0000]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut wave = wav_bytes(&pcm, 1, 32, true);
+    let invoke = || {
+        Command::new(env!("CARGO_BIN_EXE_termfi"))
+            .arg("--decode-check")
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    fs::write(&file, &wave).unwrap();
+    let output = invoke();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("F32, valid bits None"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("PCM CRC32 {:08x}", crc32fast::hash(&pcm))),
+        "{stdout}"
+    );
+    wave.truncate(wave.len() - 3);
+    fs::write(&file, wave).unwrap();
+    let output = invoke();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("decode error"));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn cli_decode_qualifies_the_supported_codec_fixture_matrix() {
+    let bin = env!("CARGO_BIN_EXE_termfi");
+    for (codec, storage, frames, crc) in [
+        ("wav", "S16", 6615, "fd2879cc"),
+        ("flac", "S32", 6615, "90f38b88"),
+        ("alac", "S32", 6615, "90f38b88"),
+        ("mp3", "F32", 6615, "90f38b88"),
+        ("aac", "F32", 8192, "e51104fb"),
+        ("adts", "F32", 8192, "e51104fb"),
+        ("vorbis", "F32", 6615, "eb9af517"),
+    ] {
+        for variant in ["bare", "tagged"] {
+            let path = format!("tests/fixtures/{codec}-{variant}.bin");
+            let output = Command::new(bin)
+                .args(["--decode-check", &path])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{path}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("), {storage}, ")),
+                "{path}: {stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("start frame 0, {frames} frames, PCM CRC32 {crc}")),
+                "{path}: {stdout}"
+            );
+        }
+    }
+    for variant in ["bare", "tagged"] {
+        let output = Command::new(bin)
+            .args([
+                "--decode-check",
+                &format!("tests/fixtures/opus-{variant}.bin"),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Opus is index-only"));
+    }
+}
+
+#[test]
+fn cli_decode_preserves_lossless_low_bits_and_selects_only_one_track() {
+    let bin = env!("CARGO_BIN_EXE_termfi");
+    let pcm: Vec<_> = (0..480)
+        .flat_map(|i| {
+            let left = [-8_388_608_i32, -1, 1, 8_388_607][i % 4];
+            let right = if i % 2 == 0 { 257_i32 } else { -259_i32 };
+            [(left << 8).to_le_bytes(), (right << 8).to_le_bytes()]
+        })
+        .flatten()
+        .collect();
+    for fixture in ["flac", "alac"] {
+        let path = format!("tests/fixtures/{fixture}-stereo-24.bin");
+        let output = Command::new(bin)
+            .args(["--decode-check", &path, "--seek-frame", "125"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{path}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("S32, valid bits Some(24), start frame 125, 355 frames"),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "PCM CRC32 {:08x}",
+                crc32fast::hash(&pcm[125 * 8..])
+            )),
+            "{stdout}"
+        );
+    }
+    let multi = "tests/fixtures/aac-multistream.bin";
+    let run = |id| {
+        Command::new(bin)
+            .args(["--decode-check", multi, "--track-id", id])
+            .output()
+            .unwrap()
+    };
+    for (id, description) in [
+        ("1", "track 1, 44100 Hz, 1 channels"),
+        ("2", "track 2, 48000 Hz, 2 channels"),
+    ] {
+        let output = run(id);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(description), "{stdout}");
+    }
+    let missing = run("99");
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Unknown track ID"));
+}
+
 #[test]
 fn cli_portable_creates_data_layout_and_rejects_readonly_lock() {
     let bin = env!("CARGO_BIN_EXE_termfi");

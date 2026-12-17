@@ -1,0 +1,571 @@
+//! The UI holds the last committed queue. A single pending edit serializes acknowledgements.
+use super::events::{AppState, Effect, MockQueueItem, Route, TransportStatus};
+use crate::db::writer::{CatalogWriter, WritePriority};
+use rusqlite::{OptionalExtension, Transaction};
+use std::{collections::HashSet, sync::mpsc, thread};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl Repeat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::All => "all",
+            Self::One => "one",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+}
+
+use super::collections::{Change, Collections};
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Edit {
+    Collection(Change),
+    Restore,
+    Append(i64),
+    Start(i64),
+    Select(Option<i64>),
+    Swap(i64, i64),
+    Remove(i64),
+    Repeat(Repeat),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Queue {
+    revision: i64,
+    pub repeat: Repeat,
+    pub pending: Option<Edit>,
+    failed: HashSet<i64>,
+    deferred_end: Option<bool>,
+    stop_pending: bool,
+}
+
+struct Snapshot {
+    collections: Option<Collections>,
+    notice: Option<&'static str>,
+    rows: Vec<MockQueueItem>,
+    current: Option<i64>,
+    revision: i64,
+    repeat: Repeat,
+    conflict: bool,
+}
+
+fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Snapshot> {
+    let (revision, current, mode): (i64, Option<i64>, String) = tx.query_row(
+        "SELECT revision,entry_id,repeat_mode FROM session WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut repeat = match mode.as_str() {
+        "off" => Repeat::Off,
+        "all" => Repeat::All,
+        "one" => Repeat::One,
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    let conflict = edit != Edit::Restore && revision != expected;
+    let mut next = current;
+    let mut revision = revision;
+    let mut notice = None;
+    let before = tx.total_changes();
+    if !conflict && let Edit::Collection(change) = &edit {
+        notice = Some(change.apply(tx)?);
+    }
+    let collections = matches!(edit, Edit::Restore | Edit::Collection(_))
+        .then(|| Collections::load(tx))
+        .transpose()?;
+    if !conflict
+        && edit != Edit::Restore
+        && (!matches!(edit, Edit::Collection(_))
+            || (matches!(edit, Edit::Collection(Change::Enqueue(_)))
+                && tx.total_changes() > before))
+    {
+        let end = || {
+            tx.query_row(
+                "SELECT coalesce(max(pos),-1)+1 FROM queue_entries",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        match edit {
+            Edit::Collection(_) => {}
+            Edit::Start(track) | Edit::Append(track) => {
+                let existing = if matches!(edit, Edit::Start(_)) {
+                    tx.query_row(
+                        "SELECT id FROM queue_entries WHERE track_id=?1 ORDER BY pos LIMIT 1",
+                        [track],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                } else {
+                    None
+                };
+                let id = match existing {
+                    Some(id) => id,
+                    None => tx.query_row(
+                        "INSERT INTO queue_entries(track_id,pos) VALUES(?1,?2) RETURNING id",
+                        [track, end()?],
+                        |r| r.get(0),
+                    )?,
+                };
+                if matches!(edit, Edit::Start(_)) {
+                    next = Some(id);
+                }
+            }
+            Edit::Select(id) => next = id,
+            Edit::Swap(a, b) => {
+                let pos = |id: i64| {
+                    tx.query_row("SELECT pos FROM queue_entries WHERE id=?1", [id], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                };
+                let (x, y) = (pos(a)?, pos(b)?);
+                // SQLite enforces UNIQUE(pos) on each update.
+                for (id, slot) in [(a, end()?), (b, x), (a, y)] {
+                    tx.execute("UPDATE queue_entries SET pos=?2 WHERE id=?1", [id, slot])?;
+                }
+            }
+            Edit::Remove(id) => {
+                if Some(id) == current {
+                    next = tx
+                        .query_row(
+                            "SELECT id FROM queue_entries WHERE pos >
+                        (SELECT pos FROM queue_entries WHERE id=?1) ORDER BY pos LIMIT 1",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                }
+                if tx.execute("DELETE FROM queue_entries WHERE id=?1", [id])? != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+            }
+            Edit::Repeat(value) => repeat = value,
+            Edit::Restore => unreachable!(),
+        }
+        let reset = next != current || matches!(edit, Edit::Start(_) | Edit::Select(_));
+        revision = tx.query_row(
+            "UPDATE session SET entry_id=?1,repeat_mode=?2,
+            position_ms=CASE WHEN ?3 THEN 0 ELSE position_ms END, revision=revision+1
+            WHERE id=1 AND revision=?4 RETURNING revision",
+            (next, repeat.label(), reset, expected),
+            |r| r.get(0),
+        )?;
+    }
+    let mut stmt = tx.prepare(
+        "SELECT q.id,q.track_id,t.title FROM queue_entries q
+        JOIN tracks t ON t.id=q.track_id ORDER BY q.pos",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let id = r.get(0)?;
+            Ok(MockQueueItem {
+                id,
+                track_id: r.get(1)?,
+                title: r.get(2)?,
+                artist: String::new(),
+                state: if Some(id) == next {
+                    "Current"
+                } else {
+                    "Queued"
+                },
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Snapshot {
+        collections,
+        notice,
+        rows,
+        current: next,
+        revision,
+        repeat,
+        conflict,
+    })
+}
+
+pub(crate) struct Client {
+    requests: mpsc::SyncSender<(i64, Edit)>,
+    replies: mpsc::Receiver<Result<Snapshot, String>>,
+    sent: bool,
+}
+
+impl Client {
+    pub fn start<'s>(
+        scope: &'s thread::Scope<'s, '_>,
+        writer: &'s CatalogWriter,
+        state: &mut AppState,
+    ) -> Self {
+        let (requests, receive) = mpsc::sync_channel(1);
+        let (send, replies) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            while let Ok((revision, edit)) = receive.recv() {
+                let (stage, result) = mpsc::sync_channel(1);
+                let ack = writer.execute_sync(WritePriority::Interactive, move |tx| {
+                    let _ = stage.send(apply(tx, revision, edit)?);
+                    Ok(())
+                });
+                let answer = ack
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| result.recv().map_err(|e| e.to_string()));
+                if send.send(answer).is_err() {
+                    break;
+                }
+            }
+        });
+        state.request_queue(Edit::Restore);
+        Self {
+            requests,
+            replies,
+            sent: false,
+        }
+    }
+
+    pub fn poll(&mut self, state: &mut AppState, effects: &mut Vec<Effect>) {
+        let Some(edit) = state.queue_state.pending.as_ref() else {
+            return;
+        };
+        if !self.sent {
+            self.sent = self
+                .requests
+                .try_send((state.queue_state.revision, edit.clone()))
+                .is_ok();
+        }
+        match self.replies.try_recv() {
+            Err(mpsc::TryRecvError::Empty) if self.sent => return,
+            Ok(result) => state.finish_queue(edit.clone(), result, effects),
+            _ => state.finish_queue(
+                edit.clone(),
+                Err("Queue worker unavailable".into()),
+                effects,
+            ),
+        }
+        self.sent = false;
+    }
+}
+
+impl AppState {
+    pub(crate) fn request_queue(&mut self, edit: Edit) {
+        if self.queue_state.pending.is_some() {
+            self.status_notice = Some("Queue edit pending. Retry shortly.".into());
+        } else {
+            self.queue_state.pending = Some(edit);
+            self.status_notice = Some("Saving queue…".into());
+        }
+        self.dirty = true;
+    }
+
+    pub(crate) fn queue_stop(&mut self, effects: &mut Vec<Effect>) {
+        self.stop_playback(effects);
+        self.queue_state.deferred_end = None;
+        if self.queue_state.pending.is_some() {
+            self.queue_state.stop_pending = true;
+        } else {
+            self.request_queue(Edit::Select(None));
+        }
+    }
+
+    pub(crate) fn queue_step(&mut self, previous: bool, ended: Option<bool>) {
+        if self.queue_state.pending.is_some() {
+            if ended.is_some() {
+                self.queue_state.deferred_end = ended;
+            } else {
+                self.status_notice = Some("Queue busy. Retry shortly.".into());
+                self.dirty = true;
+            }
+            return;
+        }
+        let index = self
+            .queue
+            .iter()
+            .position(|q| Some(q.id) == self.playing_id);
+        if ended == Some(true) {
+            if let Some(id) = self.playing_id {
+                self.queue_state.failed.insert(id);
+            }
+        } else {
+            self.queue_state.failed.clear();
+        }
+        let next = match index {
+            None => self.queue.first(),
+            Some(i) if previous => self.queue.get(if self.restart_previous {
+                i
+            } else {
+                i.saturating_sub(1)
+            }),
+            Some(i) if ended == Some(false) && self.queue_state.repeat == Repeat::One => {
+                self.queue.get(i)
+            }
+            Some(i) => {
+                let wrap = if self.queue_state.repeat == Repeat::All {
+                    i + 1
+                } else {
+                    0
+                };
+                self.queue[i + 1..]
+                    .iter()
+                    .chain(&self.queue[..wrap])
+                    .find(|q| !self.queue_state.failed.contains(&q.id))
+            }
+        };
+        self.request_queue(Edit::Select(next.map(|q| q.id)));
+    }
+
+    fn finish_queue(
+        &mut self,
+        edit: Edit,
+        result: Result<Snapshot, String>,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.queue_state.pending = None;
+        self.dirty = true;
+        let stop = std::mem::take(&mut self.queue_state.stop_pending);
+        let ended = self.queue_state.deferred_end.take();
+        let before = self.playing_id;
+        match result {
+            Err(e) => self.status_notice = Some(format!("Queue unchanged. Retry: {e}")),
+            Ok(snapshot) => {
+                let selected = self.current_frame().selected;
+                let bookmark = self.queue.get(selected).map(|q| q.id);
+                self.queue = snapshot.rows;
+                self.queue_state.revision = snapshot.revision;
+                self.queue_state.repeat = snapshot.repeat;
+                self.status_notice = Some(
+                    if snapshot.conflict {
+                        "Queue changed. Reloaded, retry the edit."
+                    } else {
+                        "Queue ready"
+                    }
+                    .into(),
+                );
+                if let Some(collections) = snapshot.collections {
+                    self.collections = collections;
+                    if let Some(msg) = snapshot.notice {
+                        self.status_notice = Some(msg.into());
+                    }
+                    if matches!(self.current_route(), Route::Playlists | Route::Favorites)
+                        || self.open_playlist().is_some()
+                    {
+                        if let Edit::Collection(Change::Move(key, id, _)) = &edit
+                            && let Some(pl) = self.open_playlist()
+                            && pl.key.0 == key.0
+                            && let Some(pos) = pl.entries.iter().position(|e| e.id == *id)
+                        {
+                            self.current_frame_mut().selected = pos;
+                        }
+                        self.sync_empty_view_state();
+                        self.clamp_scroll();
+                    }
+                }
+                if self.current_route() == Route::Queue {
+                    let index = self
+                        .queue
+                        .iter()
+                        .position(|q| Some(q.id) == bookmark)
+                        .unwrap_or(selected);
+                    self.current_frame_mut().selected = index;
+                    self.sync_empty_view_state();
+                    self.clamp_scroll();
+                }
+                if stop {
+                    self.request_queue(Edit::Select(None));
+                    return;
+                }
+                let play = !snapshot.conflict && matches!(edit, Edit::Start(_) | Edit::Select(_));
+                if play || before != snapshot.current {
+                    if let Some(item) = self.queue.iter().find(|q| Some(q.id) == snapshot.current) {
+                        self.playing_id = Some(item.id);
+                        self.current_title.clone_from(&item.title);
+                        self.current_artist.clear();
+                        self.current_album.clear();
+                        self.signal.clear();
+                        self.position_sec = 0;
+                        self.duration_sec = 0;
+                        self.restart_previous = false;
+                        if play {
+                            self.transport = TransportStatus::Idle;
+                            effects.push(Effect::LoadTrack(item.track_id));
+                        } else {
+                            self.transport = TransportStatus::Paused;
+                            effects.push(Effect::LoadPaused(item.track_id));
+                        }
+                    } else {
+                        self.stop_playback(effects);
+                    }
+                    return;
+                }
+            }
+        }
+        if stop {
+            self.request_queue(Edit::Select(None));
+        } else if let Some(failed) = ended {
+            self.queue_step(false, Some(failed));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::events::{Action, Event, FocusPane, RouteFrame, reduce};
+    use rusqlite::Connection;
+
+    fn setup() -> (Connection, AppState) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../migrations/0001.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO tracks(id,title,title_key) VALUES(42,'Orbit','orbit'),(73,'Moon','moon');",
+        )
+        .unwrap();
+        let mut state = AppState::new_mock(String::new(), false);
+        state.queue.clear();
+        state.live_browse = true;
+        state.focus = FocusPane::Content;
+        state.route_stack = vec![RouteFrame::top_level(Route::Queue)];
+        state.transport = TransportStatus::Idle;
+        (db, state)
+    }
+
+    fn commit(db: &mut Connection, app: &mut AppState) -> Vec<Effect> {
+        let edit = app.queue_state.pending.take().unwrap();
+        let tx = db.transaction().unwrap();
+        let result = apply(&tx, app.queue_state.revision, edit.clone()).unwrap();
+        tx.commit().unwrap();
+        let mut effects = vec![];
+        app.finish_queue(edit, Ok(result), &mut effects);
+        effects
+    }
+
+    fn input(app: &mut AppState, action: Action) {
+        let mut effects = vec![];
+        reduce(app, Event::Input(action), &mut effects);
+        assert!(effects.is_empty(), "Transport ran before commit");
+    }
+
+    #[test]
+    fn duplicates_follow_entry_identity_and_removal_pauses_successor() {
+        let (mut db, mut app) = setup();
+        app.request_queue(Edit::Start(42));
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
+        let first = app.playing_id.unwrap();
+        input(&mut app, Action::Enqueue);
+        assert!(commit(&mut db, &mut app).is_empty());
+        let copy = app.queue[1].id;
+        assert_ne!(first, copy);
+        app.request_queue(Edit::Append(73));
+        commit(&mut db, &mut app);
+        app.position_sec = 17;
+        input(&mut app, Action::MoveQueueDown);
+        assert_eq!(app.queue[0].id, first);
+        assert!(commit(&mut db, &mut app).is_empty());
+        assert_eq!(app.current_frame().selected, 1);
+        assert_eq!(app.position_sec, 17);
+        assert_eq!(app.playing_id, Some(first));
+        input(&mut app, Action::DeleteItem);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadPaused(73)]);
+        assert_eq!(app.transport, TransportStatus::Paused);
+        assert_eq!(app.queue[0].id, copy);
+        assert_eq!(app.playing_id, Some(app.queue[1].id));
+        input(&mut app, Action::DeleteItem);
+        assert_eq!(commit(&mut db, &mut app), [Effect::Stop]);
+    }
+
+    #[test]
+    fn manual_next_ignores_repeat_one_and_failed_cycle_is_finite() {
+        let (mut db, mut app) = setup();
+        for edit in [Edit::Start(42), Edit::Append(73), Edit::Repeat(Repeat::One)] {
+            app.request_queue(edit);
+            commit(&mut db, &mut app);
+        }
+        app.queue_step(false, Some(false));
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
+        input(&mut app, Action::NextTrack);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(73)]);
+        app.restart_previous = true;
+        input(&mut app, Action::PrevTrack);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(73)]);
+        input(&mut app, Action::PrevTrack);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
+        input(&mut app, Action::CycleRepeat);
+        commit(&mut db, &mut app);
+        assert_eq!(app.queue_state.repeat, Repeat::Off);
+        input(&mut app, Action::NextTrack);
+        commit(&mut db, &mut app);
+        app.queue_step(false, Some(false));
+        assert_eq!(commit(&mut db, &mut app), [Effect::Stop]);
+        input(&mut app, Action::CycleRepeat);
+        commit(&mut db, &mut app);
+        input(&mut app, Action::NextTrack);
+        commit(&mut db, &mut app);
+        input(&mut app, Action::NextTrack);
+        commit(&mut db, &mut app);
+        app.queue_step(false, Some(true));
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
+        app.queue_step(false, Some(true));
+        assert_eq!(commit(&mut db, &mut app), [Effect::Stop]);
+        assert_eq!(app.queue_state.pending, None);
+    }
+
+    #[test]
+    fn mid_swap_abort_rolls_back_and_stale_revision_reloads() {
+        let (mut db, mut app) = setup();
+        for edit in [Edit::Start(42), Edit::Append(73)] {
+            app.request_queue(edit);
+            commit(&mut db, &mut app);
+        }
+        db.execute_batch("CREATE TEMP TRIGGER fail_swap BEFORE UPDATE OF pos ON queue_entries WHEN NEW.pos=0 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        input(&mut app, Action::MoveQueueDown);
+        let edit = app.queue_state.pending.take().unwrap();
+        let tx = db.transaction().unwrap();
+        assert!(apply(&tx, 2, edit.clone()).is_err());
+        tx.rollback().unwrap();
+        let mut effects = vec![];
+        app.finish_queue(edit, Err("injected".into()), &mut effects);
+        assert!(effects.is_empty());
+        assert_eq!(app.queue_state.revision, 2);
+        assert_eq!(
+            db.query_row("SELECT track_id FROM queue_entries WHERE pos=0", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+            42
+        );
+        db.execute_batch("UPDATE session SET revision=3,repeat_mode='one'")
+            .unwrap();
+        input(&mut app, Action::DeleteItem);
+        assert!(commit(&mut db, &mut app).is_empty());
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue_state.repeat, Repeat::One);
+        assert!(app.status_notice.unwrap().contains("retry"));
+    }
+
+    #[test]
+    fn end_during_reorder_uses_committed_order_and_stop_wins_race() {
+        let (mut db, mut app) = setup();
+        for edit in [Edit::Start(42), Edit::Append(73)] {
+            app.request_queue(edit);
+            commit(&mut db, &mut app);
+        }
+        input(&mut app, Action::MoveQueueDown);
+        app.queue_step(false, Some(false));
+        assert!(commit(&mut db, &mut app).is_empty());
+        assert_eq!(commit(&mut db, &mut app), [Effect::Stop]);
+        input(&mut app, Action::Enter);
+        let mut effects = vec![];
+        app.queue_stop(&mut effects);
+        assert_eq!(effects, [Effect::Stop]);
+        assert!(commit(&mut db, &mut app).is_empty());
+        assert_eq!(commit(&mut db, &mut app), [Effect::Stop]);
+    }
+}

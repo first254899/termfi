@@ -10,6 +10,12 @@ The synthetic `alac-bare.bin` from FFmpeg 7.1 returned no depth through Lofty 0.
 
 Symphonia 0.6.1 MP4 ilst data reads do not enforce MetadataOptions limits. Bound actual probe reads across seeks separately, disable Lofty artwork parsing up front and cap queued text. A stream beyond the probe budget can remain unqualified. This is a read budget, not a process memory guarantee.
 
+## TF-05.1 producer decode
+
+Symphonia 0.6.1 decoded the checked-in FFmpeg 7.1 AAC-in-MP4 silence fixtures to 8,192 frames and the Ogg Vorbis fixtures to 6,615. FFmpeg's corresponding trimmed references contain 7,168 and 6,487 frames. Record the actual decoder output and avoid applying a second trim to decoder-managed formats. TF-08.1 must verify container edit lists, delay and final padding against a marked signal before qualifying those joins. An alternative is to apply missing trim in TermFi once reliable packet or container evidence identifies it.
+
+Symphonia's MP4 default selection returned track 1 for the dual-AAC fixture even though FFprobe reported the second stream as the default. Use the reader's default as a fallback and allow an explicit track ID in the diagnostic. Track 1 and track 2 decode independently. Compressed seeks replay from the start until fast seeking and codec preroll can be verified with non-silent vectors.
+
 ## Baseline
 
 These decisions apply to the first implementation baseline. Change a decision by recording the failing case, alternatives, affected task IDs, data migration and new acceptance evidence.

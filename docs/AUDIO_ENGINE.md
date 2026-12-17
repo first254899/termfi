@@ -1,5 +1,35 @@
 # Transport and PCM delivery
 
+## TF-06.1 persistent queue
+
+The UI submits one edit at a time with the expected session revision. The interactive writer transaction checks the revision, updates the order and session together, and returns the new queue only after commit. A conflict reloads the queue for retry. Each occurrence has its own ID. Moving it preserves the running stream. Removing the current entry loads the following entry paused or stops at the end. On restart the current entry starts paused at zero. Timed position checkpoints belong to TF-07.2.
+
+Manual Next bypasses repeat-one. Repeat-all wraps at the end. The player remembers failed entry IDs during a skip sequence and stops when none remain. A restored offline entry stays paused until the user acts.
+
+On 2026-12-17, 126 binary, 7 audio contract and 18 CLI tests passed on stable Windows x64 MSVC, rustc 1.100.1 (20ddd0171), Cargo 1.100.1 (3acc79c0c), Windows SDK 10.0.26100.0. No dependency or feature changes. rusqlite 0.43.0 retained default, bundled, backup and hooks. The tests include transaction rollback, stale revisions, reopen, stop during a write and end-of-track during reorder.
+
+For the separate native check set `TERMFI_TEST_OUTPUT` to an ID from `termfi --list-outputs` and run `cargo test --locked --bin termfi native_queue_transport -- --ignored --nocapture`. Speakers (Realtek(R) Audio), Realtek High Definition Audio(SST) driver 6.0.9553.1, opened a generated silent 44.1 kHz mono S16 WAV as 48 kHz stereo F32 with a 480-frame period. The original entry kept playing through both moves. Removing it selected the duplicate paused at zero. Resume and Stop passed. Reopening with both entries unavailable in repeat-all stayed paused until Resume, then stopped after one traversal. The WAV remained unchanged.
+
+## TF-05.4 interactive transport
+
+The playback worker resolves the track ID against a private catalog reader and verifies root and file identity before opening media. TF-06.1 supersedes the original temporary page queue.
+
+TF-05.2 through TF-05.4 verification on 2026-12-17 passed 120 binary, 7 audio contract and 18 CLI tests, strict Clippy, the harness and portable release smoke. Attached-console restoration and the silent transport test passed separately. The earlier Realtek speaker test reported 48,000 output frames, estimated source frame 44,100 and zero underruns for explicit, saved and default selections.
+
+The UI submits up to 16 commands without waiting. Stop and shutdown invalidate the active generation independently of capacity. The callback checks that generation before consuming PCM. The worker drops the previous stream before reopening and processes queued seek deltas before decoding. Compressed seeks check cancellation between packets. Presentation estimates reach the UI at most ten times per second during steady playback. The volume control applies to newly produced frames.
+
+Pause releases the endpoint and keeps the presented source frame. A paused seek validates the target without feeding samples. A failed seek keeps the previous cursor and pauses with an error. A lost endpoint retries after 1, 2, 4 and then 10 seconds while preserving pause intent. See [native recovery evidence](WASAPI_BACKEND.md#tf-054-recovery-check).
+
+## TF-05.2 delivery verification
+
+`--decode-check` now hashes media returned by a deterministic fake endpoint with a 10 ms period. Each stream owns one generation and one entry at the source rate with zero conversion delay. The fake device presents immediately. Control drains up to 256 pending spans and passes the absolute device frame to the clock. When the ledger fills, rendering supplies silence and preserves queued media. Invalidate the old stream before replacing it.
+
+Windows x64 MSVC, rustc 1.100.1 (20ddd0171), SDK 10.0.26100.0, rtrb 0.4.1 default/std promoted to runtime with unchanged lockfile. Format and strict Clippy passed. 114 binary, 6 audio contract and 17 CLI tests passed. The thread-local heap meter covers variable requests, wrap, prefill, unsigned silence, short EOF, stop and ledger saturation. Real endpoint latency and driver behavior remain unverified until TF-05.3.
+
+TF-05.1 decodes a selected stream on the file-owning worker. The producer reuses a byte buffer and copies at most 1,024 interleaved source frames per block. Each block carries its source-frame position, rate, channel layout, native sample storage and integer valid bits when known. On Windows x64 the PCM bytes are little-endian. A format change or decoder error stops the stream. Probe reads are bounded independently of normal decode reads.
+
+Use `termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]` for a read-only decode and PCM checksum through the executable. WAV PCM seeks to a preceding packet then discards to the requested source frame. Compressed formats reopen and decode from the beginning so the suffix retains decoder state. This seek is linear in source time. A failed seek leaves the active decoder and its pending samples intact. The diagnostic opens neither an audio endpoint nor a catalog.
+
 Audio control owns one stream generation and desired transport state. A decode worker owns the file, packet reader, decoder, trim offsets, converters and DSP plan. Decoding and DSP are separate stages on the same worker to avoid an extra copy and queue. Control receives a resolved path and track/queue entry ID before opening media. Device negotiation and construction occur off the UI. A backend owns its stream and consumer until stop has quiesced rendering.
 
 ```rust
