@@ -871,16 +871,7 @@ pub(crate) fn relink_tracks(
         [provisional_track],
     )?;
 
-    let (history_count, plays, skips, last_play_ms): (i64, i64, i64, Option<i64>) = tx.query_row(
-        "SELECT count(*),
-                coalesce(sum(CASE WHEN lower(reason) LIKE 'skip%' THEN 0
-                                  WHEN lower(reason)='interrupted' THEN 0 ELSE 1 END),0),
-                coalesce(sum(CASE WHEN lower(reason) LIKE 'skip%' THEN 1 ELSE 0 END),0),
-                max(started_ms)
-             FROM history WHERE track_id=?",
-        [historical_track],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    )?;
+    let has_history = refresh_stats(tx, historical_track)?;
     let target_stats: Option<(i64, i64, Option<i64>)> = tx
         .query_row(
             "SELECT plays, skips, last_play_ms FROM stats WHERE track_id=?",
@@ -889,8 +880,8 @@ pub(crate) fn relink_tracks(
         )
         .optional()?;
     tx.execute("DELETE FROM stats WHERE track_id=?", [provisional_track])?;
-    let merged_stats = if history_count > 0 {
-        Some((plays, skips, last_play_ms))
+    let merged_stats = if has_history {
+        None
     } else if let (Some((plays_a, skips_a, last_a)), Some((plays_b, skips_b, last_b))) =
         (target_stats, provisional_stats)
     {
@@ -912,6 +903,28 @@ pub(crate) fn relink_tracks(
     }
     tx.execute("DELETE FROM tracks WHERE id=?", [provisional_track])?;
     Ok(())
+}
+
+// Relinking and finalization must classify the same rows. Legacy completed and
+// skipped rows predate measured intervals and retain their recorded outcome.
+pub(crate) fn refresh_stats(tx: &Transaction<'_>, track: i64) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "WITH intervals AS (
+           SELECT started_ms,reason, CASE
+             WHEN reason='completed' THEN 1
+             WHEN reason LIKE 'skip%' THEN 0
+             WHEN heard_ms >= CASE WHEN duration_ms BETWEEN 1 AND 59999
+               THEN (duration_ms+1)/2 ELSE 30000 END THEN 1 ELSE 0 END AS played
+           FROM history JOIN tracks ON tracks.id=history.track_id
+           WHERE track_id=?1 AND reason!='open')
+         INSERT INTO stats(track_id,plays,skips,last_play_ms)
+         SELECT ?1,sum(played),sum(played=0 AND (reason='next' OR reason LIKE 'skip%')),
+                max(CASE WHEN played OR reason LIKE 'skip%' THEN started_ms END)
+         FROM intervals HAVING count(*)>0
+         ON CONFLICT(track_id) DO UPDATE SET plays=excluded.plays,skips=excluded.skips,
+             last_play_ms=excluded.last_play_ms",
+        [track],
+    )? != 0)
 }
 
 #[derive(PartialEq)]

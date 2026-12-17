@@ -361,6 +361,7 @@ pub enum Effect {
     PlayTrack { title: String, artist: String },
     TogglePlayback,
     LoadTrack(i64),
+    Advance(Option<i64>),
     LoadPaused(i64),
     Stop,
     NextTrack,
@@ -639,6 +640,8 @@ pub struct MockFavorite {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockRecent {
+    pub id: i64,
+    pub track: i64,
     pub started: String,
     pub title: String,
     pub heard: String,
@@ -970,11 +973,15 @@ impl AppState {
             ],
             recent: vec![
                 MockRecent {
+                    id: 1,
+                    track: 0,
                     started: "10:32".to_string(),
                     title: "One Summer".to_string(),
                     heard: "3:42".to_string(),
                 },
                 MockRecent {
+                    id: 2,
+                    track: 0,
                     started: "10:28".to_string(),
                     title: "Night Bus".to_string(),
                     heard: "3:10".to_string(),
@@ -2366,6 +2373,11 @@ fn jump_selection(state: &mut AppState, to_first: bool, effects: &mut Vec<Effect
 
 impl AppState {
     pub(crate) fn stop_playback(&mut self, effects: &mut Vec<Effect>) {
+        self.clear_playback();
+        effects.push(Effect::Stop);
+    }
+
+    pub(crate) fn clear_playback(&mut self) {
         self.playing_id = None;
         for item in &mut self.queue {
             item.state = "Queued";
@@ -2377,7 +2389,6 @@ impl AppState {
         self.current_album.clear();
         self.signal.clear();
         self.transport = TransportStatus::Idle;
-        effects.push(Effect::Stop);
         self.dirty = true;
     }
 }
@@ -2559,6 +2570,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         }
         (Route::Recent, _) => {
             if let Some(rec) = state.recent.get(frame.selected).cloned() {
+                if state.live_browse {
+                    state.request_queue(Edit::Start(rec.track));
+                    return;
+                }
                 start_mock_playback(state, rec.title, "Recent".to_string(), effects);
             }
         }

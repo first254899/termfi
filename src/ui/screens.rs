@@ -704,9 +704,14 @@ fn build_route_rows(
                 .iter()
                 .map(|r| {
                     if wide_cols {
-                        format!("{:<8} {:<20} {}", r.started, r.title, r.heard)
+                        format!(
+                            "{:<8} {:<20} {}",
+                            r.started,
+                            super::layout::sanitize_terminal_text(&r.title),
+                            super::layout::sanitize_terminal_text(&r.heard)
+                        )
                     } else {
-                        r.title.clone()
+                        super::layout::sanitize_terminal_text(&r.title)
                     }
                 })
                 .collect();

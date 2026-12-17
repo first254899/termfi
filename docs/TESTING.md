@@ -1,5 +1,31 @@
 # Verification and release evidence
 
+## TF-06.3 listening history · 2026-12-17
+
+Each playback starts a new token on the first presented source frames. Pause, seek
+and output replacement keep the token. Each output stream starts measuring from
+its own source origin, excluding seek jumps and device silence. The control worker
+queues a checkpoint at first presentation, every five seconds of heard media
+and on suspension. A crash can lose frames since the last committed checkpoint.
+
+The catalog writer closes open rows as interrupted on startup. Only open rows
+accept updates. Terminal writes and track relinking use the same statistics query.
+Recent displays the newest 100 intervals in local time after commit. Enter replays
+the selected track by catalog ID, including when titles match.
+
+The fake presentation clock covered repeated polls, backward and forward seeks,
+resampling and underrun silence. SQLite tests covered short and unknown durations,
+duplicate terminal events, a failed statistics write and restart with an open row.
+All 154 automated Rust tests passed on the TF-06.2 toolchain and locked features
+below. Attached Windows console restoration passed separately.
+
+The ignored `native_queue_transport` test also passed separately on Speakers
+(Realtek(R) Audio), driver 6.0.9553.1, shared 48 kHz stereo F32, 480-frame period.
+Play a silent 44.1 kHz mono S16 WAV, remove the current entry, resume its duplicate,
+seek forward five seconds at one second and press Next. The cursor reached six
+seconds. Both history rows measured 1,000–4,999 ms each, with one skip and zero
+plays. This checks the presentation clock, without measuring acoustic output.
+
 ## TF-06.2 collections · 2026-12-17
 
 `collections_keyboard_reopen_and_revision_conflict` passed on rustc 1.100.1

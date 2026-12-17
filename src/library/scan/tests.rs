@@ -504,7 +504,7 @@ fn native_queue_transport() {
         app.live_browse = true;
         app.route_stack = vec![RouteFrame::top_level(Route::Queue)];
         app.focus = FocusPane::Content;
-        let audio = playback::Client::start(scope, &db, &mut app);
+        let audio = playback::Client::start(scope, &db, &mut app, &f.writer);
         let mut client = queue::Client::start(scope, &f.writer, &mut app);
         let mut effects = vec![Effect::SelectDevice { name: id.clone() }];
         let mut wait = |state: &mut AppState,
@@ -555,8 +555,20 @@ fn native_queue_transport() {
         assert_eq!(app.playing_id, Some(second));
         assert_eq!(f.count("SELECT entry_id FROM session"), second);
         wait(&mut app, Some(Action::TogglePlayPause), Playing, 1);
-        wait(&mut app, Some(Action::Stop), Idle, 0);
+        app.route_stack = vec![RouteFrame::top_level(Route::Playing)];
+        wait(&mut app, Some(Action::SeekForward), Playing, 6);
+        wait(&mut app, Some(Action::NextTrack), Idle, 0);
     });
+    assert_eq!(
+        f.count("SELECT count(*) FROM history WHERE heard_ms BETWEEN 1000 AND 4999"),
+        2
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM history WHERE reason='next'"),
+        1
+    );
+    assert_eq!(f.count("SELECT skips FROM stats"), 1);
+    assert_eq!(f.count("SELECT plays FROM stats"), 0);
     // An offline selection must not autoplay a different track on restart.
     f.writer.execute_sync(crate::db::writer::WritePriority::Interactive, |tx| {
         tx.execute_batch("UPDATE locations SET state='missing';
@@ -566,7 +578,7 @@ fn native_queue_transport() {
     std::thread::scope(|scope| {
         let mut app = AppState::new_mock(String::new(), false);
         app.live_browse = true;
-        let audio = playback::Client::start(scope, &db, &mut app);
+        let audio = playback::Client::start(scope, &db, &mut app, &f.writer);
         let mut client = queue::Client::start(scope, &f.writer, &mut app);
         let mut effects = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -629,7 +641,7 @@ fn native_transport_recovery() {
     std::thread::scope(|scope| {
         let mut app = AppState::new_mock(String::new(), false);
         app.live_browse = true;
-        let client = Client::start(scope, &db, &mut app);
+        let client = Client::start(scope, &db, &mut app, &f.writer);
         let mut step = |mut effects: Vec<Effect>, status: TransportStatus, min: u32| {
             let until = Instant::now()
                 + Duration::from_secs(
