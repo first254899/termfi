@@ -342,7 +342,9 @@ fn build_route_rows(
             crate::db::browse::View::Tracks(crate::db::browse::Filter::Album(_), _) => {
                 "Disc/track order"
             }
-            crate::db::browse::View::Tracks(..) => "Enter: play   [s] Sort   PgUp/PgDn: browse",
+            crate::db::browse::View::Tracks(..) => {
+                "Enter: play   e: enqueue   [s] Sort   PgUp/PgDn: browse"
+            }
             _ => "Enter: open   PgUp/PgDn: browse",
         };
         return (
@@ -559,7 +561,17 @@ fn build_route_rows(
             )
         }
         (Route::Queue, _) => {
-            let hdr = if wide_cols {
+            let hdr = if state.live_browse {
+                format!(
+                    "Repeat: {}   {}",
+                    state.queue_state.repeat.label(),
+                    if state.queue_state.pending.is_some() {
+                        "Saving…"
+                    } else {
+                        "r: change"
+                    }
+                )
+            } else if wide_cols {
                 "#    Title                     State".to_string()
             } else {
                 "#    Title".to_string()
@@ -569,6 +581,14 @@ fn build_route_rows(
                 .iter()
                 .enumerate()
                 .map(|(idx, q)| {
+                    if state.live_browse {
+                        let mark = if Some(q.id) == state.playing_id {
+                            state.transport.label()
+                        } else {
+                            ""
+                        };
+                        return format!("{:02} {mark} {}", idx + 1, q.title);
+                    }
                     if wide_cols {
                         format!("{:02}   {:<24} {}", idx + 1, q.title, q.state)
                     } else {
@@ -581,7 +601,7 @@ fn build_route_rows(
                 rows,
                 Some(
                     if state.live_browse {
-                        "Enter: play   Shift+K/J: move   Del: remove"
+                        "Enter: play   e: append   K/J: move   Del: remove"
                     } else {
                         "Shift+K/J: move    Del: remove"
                     }

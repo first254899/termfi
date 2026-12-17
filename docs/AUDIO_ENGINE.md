@@ -1,8 +1,20 @@
 # Transport and PCM delivery
 
+## TF-06.1 persistent queue
+
+The UI submits one edit at a time with the expected session revision. The interactive writer transaction checks the revision, updates the order and session together, and returns the new queue only after commit. A conflict reloads the queue for retry. Each occurrence has its own ID. Moving it preserves the running stream. Removing the current entry loads the following entry paused or stops at the end. On restart the current entry starts paused at zero. Timed position checkpoints belong to TF-07.2.
+
+Manual Next bypasses repeat-one. Repeat-all wraps at the end. The player remembers failed entry IDs during a skip sequence and stops when none remain. A restored offline entry stays paused until the user acts.
+
+On 2026-12-17, 126 binary, 7 audio contract and 18 CLI tests passed on stable Windows x64 MSVC, rustc 1.100.1 (20ddd0171), Cargo 1.100.1 (3acc79c0c), Windows SDK 10.0.26100.0. No dependency or feature changes. rusqlite 0.43.0 retained default, bundled, backup and hooks. The tests include transaction rollback, stale revisions, reopen, stop during a write and end-of-track during reorder.
+
+For the separate native check set `TERMFI_TEST_OUTPUT` to an ID from `termfi --list-outputs` and run `cargo test --locked --bin termfi native_queue_transport -- --ignored --nocapture`. Speakers (Realtek(R) Audio), Realtek High Definition Audio(SST) driver 6.0.9553.1, opened a generated silent 44.1 kHz mono S16 WAV as 48 kHz stereo F32 with a 480-frame period. The original entry kept playing through both moves. Removing it selected the duplicate paused at zero. Resume and Stop passed. Reopening with both entries unavailable in repeat-all stayed paused until Resume, then stopped after one traversal. The WAV remained unchanged.
+
 ## TF-05.4 interactive transport
 
-Enter on a playable catalog row queues the current page by track ID. Queue edits last until another page is loaded or the process exits. The playback worker resolves the ID against a private catalog reader and verifies root and file identity before opening media. Missing entries advance toward the end of the queue without wrapping.
+The playback worker resolves the track ID against a private catalog reader and verifies root and file identity before opening media. TF-06.1 supersedes the original temporary page queue.
+
+TF-05.2 through TF-05.4 verification on 2026-12-17 passed 120 binary, 7 audio contract and 18 CLI tests, strict Clippy, the harness and portable release smoke. Attached-console restoration and the silent transport test passed separately. The earlier Realtek speaker test reported 48,000 output frames, estimated source frame 44,100 and zero underruns for explicit, saved and default selections.
 
 The UI submits up to 16 commands without waiting. Stop and shutdown invalidate the active generation independently of capacity. The callback checks that generation before consuming PCM. The worker drops the previous stream before reopening and processes queued seek deltas before decoding. Compressed seeks check cancellation between packets. Presentation estimates reach the UI at most ten times per second during steady playback. The volume control applies to newly produced frames.
 

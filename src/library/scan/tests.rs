@@ -471,6 +471,141 @@ impl Fixture {
     }
 }
 
+fn silent_wav(seconds: u32) -> Vec<u8> {
+    let len = 44100u32 * 2 * seconds;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + len).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(44100u32.to_le_bytes());
+    wav.extend(88200u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(len.to_le_bytes());
+    wav.resize(44 + len as usize, 0);
+    wav
+}
+
+#[test]
+#[ignore = "silent queue test on TERMFI_TEST_OUTPUT"]
+fn native_queue_transport() {
+    use crate::app::{
+        events::{Action, AppState, Event, FocusPane, Route, RouteFrame, TransportStatus, reduce},
+        playback, queue,
+    };
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let f = Fixture::new();
+    let path = f.root.path.join("queue.wav");
+    let wav = silent_wav(30);
+    fs::write(&path, &wav).unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().0);
+    let track = f.count("SELECT id FROM tracks");
+    let db = f.temp.0.join("library.sqlite3");
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.route_stack = vec![RouteFrame::top_level(Route::Queue)];
+        app.focus = FocusPane::Content;
+        let audio = playback::Client::start(scope, &db, &mut app);
+        let mut client = queue::Client::start(scope, &f.writer, &mut app);
+        let mut effects = vec![Effect::SelectDevice { name: id.clone() }];
+        let mut wait = |state: &mut AppState,
+                        command: Option<Action>,
+                        expected: TransportStatus,
+                        seconds: u32| {
+            if let Some(action) = command {
+                reduce(state, Event::Input(action), &mut effects);
+            }
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                client.poll(state, &mut effects);
+                audio.poll(state, &mut effects);
+                effects.clear();
+                if state.queue_state.pending.is_none()
+                    && state.device_id == id
+                    && state.transport == expected
+                    && state.position_sec >= seconds
+                {
+                    println!(
+                        "{expected:?} {:?} {}s {} {}",
+                        state.playing_id, state.position_sec, state.active_device, state.signal
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{:?} {:?}",
+                    state.transport,
+                    state.status_notice
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        use TransportStatus::*;
+        wait(&mut app, None, Idle, 0);
+        app.request_queue(queue::Edit::Start(track));
+        wait(&mut app, None, Playing, 1);
+        let first = app.playing_id.unwrap();
+        wait(&mut app, Some(Action::Enqueue), Playing, 1);
+        let second = app.queue[1].id;
+        assert_ne!(first, second);
+        wait(&mut app, Some(Action::MoveQueueDown), Playing, 1);
+        assert_eq!(app.playing_id, Some(first));
+        assert_eq!(app.queue[1].id, first);
+        wait(&mut app, Some(Action::MoveQueueUp), Playing, 1);
+        wait(&mut app, Some(Action::DeleteItem), Paused, 0);
+        assert_eq!(app.playing_id, Some(second));
+        assert_eq!(f.count("SELECT entry_id FROM session"), second);
+        wait(&mut app, Some(Action::TogglePlayPause), Playing, 1);
+        wait(&mut app, Some(Action::Stop), Idle, 0);
+    });
+    // An offline selection must not autoplay a different track on restart.
+    f.writer.execute_sync(crate::db::writer::WritePriority::Interactive, |tx| {
+        tx.execute_batch("UPDATE locations SET state='missing';
+            INSERT INTO queue_entries(track_id,pos) SELECT track_id,pos+1 FROM queue_entries;
+            UPDATE session SET entry_id=(SELECT min(id) FROM queue_entries), repeat_mode='all',revision=revision+1;")
+    }).unwrap();
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        let audio = playback::Client::start(scope, &db, &mut app);
+        let mut client = queue::Client::start(scope, &f.writer, &mut app);
+        let mut effects = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut resumed = false;
+        let mut attempted = 0;
+        loop {
+            client.poll(&mut app, &mut effects);
+            attempted += effects
+                .iter()
+                .filter(|e| matches!(e, Effect::LoadTrack(_)))
+                .count();
+            audio.poll(&mut app, &mut effects);
+            effects.clear();
+            if !resumed
+                && app
+                    .status_notice
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Paused track unavailable"))
+            {
+                assert_eq!(app.transport, TransportStatus::Paused);
+                assert_eq!(attempted, 0);
+                reduce(
+                    &mut app,
+                    Event::Input(Action::TogglePlayPause),
+                    &mut effects,
+                );
+                resumed = true;
+            } else if resumed && app.playing_id.is_none() && app.queue_state.pending.is_none() {
+                assert_eq!(attempted, 1);
+                assert_eq!(app.transport, TransportStatus::Idle);
+                break;
+            }
+            assert!(Instant::now() < deadline, "{:?}", app.status_notice);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(fs::read(path).unwrap(), wav);
+}
+
 #[test]
 #[ignore = "native silent transport, set TERMFI_TEST_OUTPUT and optionally TERMFI_TEST_UNPLUG"]
 fn native_transport_recovery() {
@@ -481,20 +616,12 @@ fn native_transport_recovery() {
     let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
     let f = Fixture::new();
     let path = f.root.path.join("transport.wav");
-    let len = 44100u32 * 2 * 210;
     let unplug = std::env::var("TERMFI_TEST_UNPLUG").unwrap_or_default();
     assert!(matches!(
         unplug.as_str(),
         "" | "paused" | "playing" | "both"
     ));
-    let mut wav = b"RIFF".to_vec();
-    wav.extend((36 + len).to_le_bytes());
-    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    wav.extend(44100u32.to_le_bytes());
-    wav.extend(88200u32.to_le_bytes());
-    wav.extend(b"\x02\0\x10\0data");
-    wav.extend(len.to_le_bytes());
-    wav.resize(44 + len as usize, 0);
+    let wav = silent_wav(210);
     fs::write(&path, &wav).unwrap();
     assert!(f.scanner().run(&f.root).unwrap().0);
     let track = f.count("SELECT id FROM tracks");

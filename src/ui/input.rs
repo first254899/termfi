@@ -155,6 +155,7 @@ fn translate_key(
         KeyCode::Char('?') if !is_repeat => Some(Action::OpenHelp),
         KeyCode::Char('a') if !is_repeat => Some(Action::OpenContextMenu),
         KeyCode::Char('s') if !is_repeat => Some(Action::CycleSort),
+        KeyCode::Char('r') if !is_repeat && route == Route::Queue => Some(Action::CycleRepeat),
         KeyCode::Char('r') if !is_repeat => Some(Action::Scan),
         KeyCode::Char('R') if !is_repeat && route == Route::Library => Some(Action::Rebuild),
         KeyCode::Char('D') if !is_repeat && route == Route::Library => Some(Action::Detach),
@@ -164,6 +165,15 @@ fn translate_key(
         KeyCode::Char('K') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueUp),
         KeyCode::Char('J') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueDown),
         KeyCode::Delete if !is_repeat => Some(Action::DeleteItem),
+        KeyCode::Char('e')
+            if !is_repeat
+                && matches!(
+                    route,
+                    Route::Queue | Route::Folders | Route::Tracks | Route::Search
+                ) =>
+        {
+            Some(Action::Enqueue)
+        }
         KeyCode::Char('e') if !is_repeat => Some(Action::RenamePlaylist),
         KeyCode::Char('f') if !is_repeat => Some(Action::ToggleFavorite),
         KeyCode::Char('p') if !is_repeat => Some(Action::CyclePresets),

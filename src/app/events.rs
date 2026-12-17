@@ -1,3 +1,4 @@
+use super::queue::{Edit, Queue};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// All 17 documented routes in `docs/UI_DESIGN.md`.
@@ -296,6 +297,8 @@ pub enum Action {
     Back,
     Cancel,
     TogglePlayPause,
+    Enqueue,
+    CycleRepeat,
     Stop,
     NextTrack,
     PrevTrack,
@@ -332,7 +335,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Event {
-    TrackEnded,
+    TrackEnded { failed: bool },
     Input(Action),
     Resize(u16, u16),
     Tick,
@@ -354,6 +357,7 @@ pub enum Effect {
     PlayTrack { title: String, artist: String },
     TogglePlayback,
     LoadTrack(i64),
+    LoadPaused(i64),
     Stop,
     NextTrack,
     PrevTrack,
@@ -610,6 +614,7 @@ pub struct MockFolderEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockQueueItem {
+    pub track_id: i64,
     pub id: i64,
     pub title: String,
     pub artist: String,
@@ -710,6 +715,7 @@ pub struct AppState {
     pub genres: Vec<MockGenre>,
     pub folders: Vec<MockFolderEntry>,
     pub queue: Vec<MockQueueItem>,
+    pub(crate) queue_state: Queue,
     pub playlists: Vec<MockPlaylist>,
     pub favorites: Vec<MockFavorite>,
     pub recent: Vec<MockRecent>,
@@ -912,20 +918,24 @@ impl AppState {
                     is_dir: false,
                 },
             ],
+            queue_state: Queue::default(),
             queue: vec![
                 MockQueueItem {
+                    track_id: 1,
                     id: 1,
                     title: "One Summer".to_string(),
                     artist: "Mali".to_string(),
                     state: "Playing",
                 },
                 MockQueueItem {
+                    track_id: 2,
                     id: 2,
                     title: "Night Bus".to_string(),
                     artist: "Lum".to_string(),
                     state: "Next",
                 },
                 MockQueueItem {
+                    track_id: 3,
                     id: 3,
                     title: "เพลงกลางคืน".to_string(),
                     artist: "มาลี".to_string(),
@@ -1064,6 +1074,23 @@ impl AppState {
         let q = self.help_filter.trim().to_lowercase();
         let mut bindings = live_key_bindings(context_route, context_ctx);
         if self.live_browse {
+            if context_route == Route::Queue {
+                bindings.push(KeyBinding {
+                    keys: "r",
+                    description: "Repeat off / all / one",
+                    scope: "Queue",
+                });
+            }
+            if matches!(
+                context_route,
+                Route::Tracks | Route::Folders | Route::Search | Route::Queue
+            ) {
+                bindings.push(KeyBinding {
+                    keys: "e",
+                    description: "Append track to queue",
+                    scope: "Tracks",
+                });
+            }
             bindings.push(KeyBinding {
                 keys: "x",
                 description: "Stop playback",
@@ -1378,7 +1405,7 @@ impl AppState {
         }
     }
 
-    fn clamp_scroll(&mut self) {
+    pub(crate) fn clamp_scroll(&mut self) {
         let visible = self.viewport_rows.max(1);
         let frame = self.current_frame_mut();
         if frame.selected < frame.scroll_offset {
@@ -1449,15 +1476,7 @@ impl AppState {
 /// Synchronous reducer translating `Event` into state transitions and `Effect`s.
 pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
     match event {
-        Event::TrackEnded => {
-            if let Some(i) = state
-                .queue
-                .iter()
-                .position(|q| Some(q.id) == state.playing_id)
-            {
-                state.play_entry(i + 1, effects);
-            }
-        }
+        Event::TrackEnded { failed } => state.queue_step(false, Some(failed)),
         Event::Shutdown => {
             state.should_quit = true;
         }
@@ -1687,12 +1706,31 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.push_route(frame, effects);
             }
         }
+        Action::Stop if state.live_browse => state.queue_stop(effects),
         Action::Stop => state.stop_playback(effects),
+        Action::CycleRepeat if state.live_browse && state.current_route() == Route::Queue => {
+            state.request_queue(Edit::Repeat(state.queue_state.repeat.next()));
+        }
+        Action::Enqueue if state.live_browse && state.focus == FocusPane::Content => {
+            let sel = state.current_frame().selected;
+            let id = if state.current_route() == Route::Queue {
+                state.queue.get(sel).map(|q| q.track_id)
+            } else {
+                state
+                    .catalog_pages
+                    .as_ref()
+                    .and_then(|p| p.current.rows.get(sel))
+                    .and_then(|row| row.track_id())
+            };
+            if let Some(track) = id {
+                state.request_queue(Edit::Append(track));
+            }
+        }
         Action::TogglePlayPause if state.live_browse => {
             if state.playing_id.is_some() {
                 effects.push(Effect::TogglePlayback);
             } else {
-                state.play_entry(0, effects);
+                state.queue_step(false, None);
             }
         }
         Action::TogglePlayPause => {
@@ -1705,17 +1743,7 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::NextTrack | Action::PrevTrack if state.live_browse => {
-            let index = state
-                .queue
-                .iter()
-                .position(|q| Some(q.id) == state.playing_id);
-            let target = match (index, action) {
-                (None, _) => 0,
-                (Some(i), Action::NextTrack) => i + 1,
-                (Some(i), _) if state.restart_previous => i,
-                (Some(i), _) => i.saturating_sub(1),
-            };
-            state.play_entry(target, effects);
+            state.queue_step(action == Action::PrevTrack, None);
         }
         Action::NextTrack => {
             if state.queue.len() > 1 {
@@ -1886,6 +1914,25 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.cycle_search_mode();
             state.dirty = true;
         }
+        Action::MoveQueueUp | Action::MoveQueueDown | Action::DeleteItem
+            if state.live_browse && state.current_route() == Route::Queue =>
+        {
+            let sel = state.current_frame().selected;
+            if let Some(item) = state.queue.get(sel) {
+                if action == Action::DeleteItem {
+                    state.request_queue(Edit::Remove(item.id));
+                } else {
+                    let other = if action == Action::MoveQueueUp {
+                        sel.checked_sub(1)
+                    } else {
+                        Some(sel + 1)
+                    };
+                    if let Some(row) = other.and_then(|i| state.queue.get(i)) {
+                        state.request_queue(Edit::Swap(item.id, row.id));
+                    }
+                }
+            }
+        }
         Action::MoveQueueUp if state.current_route() == Route::Queue => {
             let sel = state.current_frame().selected;
             if sel > 0 && sel < state.queue.len() {
@@ -1906,9 +1953,6 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             let sel = state.current_frame().selected;
             match state.current_route() {
                 Route::Queue if sel < state.queue.len() => {
-                    if state.live_browse && Some(state.queue[sel].id) == state.playing_id {
-                        reduce_action(state, Action::Stop, effects);
-                    }
                     state.queue.remove(sel);
                     state.sync_empty_view_state();
                     state.dirty = true;
@@ -2206,26 +2250,6 @@ impl AppState {
         effects.push(Effect::Stop);
         self.dirty = true;
     }
-
-    fn play_entry(&mut self, index: usize, effects: &mut Vec<Effect>) {
-        let Some(item) = self.queue.get(index) else {
-            self.stop_playback(effects);
-            return;
-        };
-        self.playing_id = Some(item.id);
-        self.current_title.clone_from(&item.title);
-        self.current_artist.clear();
-        self.current_album.clear();
-        self.position_sec = 0;
-        self.duration_sec = 0;
-        self.restart_previous = false;
-        self.status_notice = Some("Opening track…".into());
-        effects.push(Effect::LoadTrack(item.id));
-        for (i, item) in self.queue.iter_mut().enumerate() {
-            item.state = if i == index { "Current" } else { "Queued" };
-        }
-        self.dirty = true;
-    }
 }
 
 fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
@@ -2246,22 +2270,7 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         if let Some(page) = &state.catalog_pages
             && let Some(id) = page.current.rows.get(selected).and_then(|r| r.track_id())
         {
-            state.queue = page
-                .current
-                .rows
-                .iter()
-                .filter_map(|row| {
-                    Some(MockQueueItem {
-                        id: row.track_id()?,
-                        title: row.label.clone(),
-                        artist: String::new(),
-                        state: "Queued",
-                    })
-                })
-                .collect();
-            if let Some(index) = state.queue.iter().position(|item| item.id == id) {
-                state.play_entry(index, effects);
-            }
+            state.request_queue(Edit::Start(id));
             return;
         }
         if let Some(row) = state
@@ -2286,7 +2295,9 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
     }
     let frame = state.current_frame().clone();
     if state.live_browse && frame.route == Route::Queue {
-        state.play_entry(frame.selected, effects);
+        if let Some(item) = state.queue.get(frame.selected) {
+            state.request_queue(Edit::Select(Some(item.id)));
+        }
         return;
     }
     match (frame.route, &frame.context) {

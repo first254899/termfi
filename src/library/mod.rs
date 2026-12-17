@@ -238,6 +238,7 @@ pub fn run(
     };
     // This coordinator uses synchronous acknowledgements for every write.
     drop(writer.take_notifications());
+    let writer = &*writer;
     thread::scope(|scope| {
         let worker = scope.spawn(move || -> io::Result<()> {
             let db = Catalog::open_reader(path).map_err(io::Error::other)?;
@@ -296,7 +297,7 @@ pub fn run(
             Ok(())
         });
         let result = if interactive {
-            crate::ui::run_interactive_shell(display, false, &library, path)
+            crate::ui::run_interactive_shell(display, false, &library, path, writer)
         } else {
             Ok(())
         };

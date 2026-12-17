@@ -86,9 +86,10 @@ struct Intent {
 impl Intent {
     fn command(&mut self, effect: &Effect) {
         match effect {
-            Effect::LoadTrack(id) => {
+            Effect::LoadTrack(id) | Effect::LoadPaused(id) => {
                 *self = Self {
                     id: Some(*id),
+                    paused: matches!(effect, Effect::LoadPaused(_)),
                     ..Self::default()
                 }
             }
@@ -144,7 +145,7 @@ struct Snapshot {
     artist: String,
     album: String,
     notice: Option<String>,
-    ended: bool,
+    ended: Option<bool>,
 }
 
 #[derive(Default)]
@@ -241,8 +242,8 @@ impl Client {
             state.active_device = s.endpoint;
             state.signal = s.signal;
             state.dirty = true;
-            if s.ended {
-                reduce(state, Event::TrackEnded, effects);
+            if let Some(failed) = s.ended {
+                reduce(state, Event::TrackEnded { failed }, effects);
             }
             if let Some(message) = s.notice {
                 state.status_notice = Some(message);
@@ -256,7 +257,7 @@ impl Client {
                 if matches!(effect, Effect::Stop) {
                     self.link.stop.store(generation, Release);
                 } else if let Err(error) = self.send.try_send((generation, effect.clone())) {
-                    if matches!(effect, Effect::LoadTrack(_)) {
+                    if matches!(effect, Effect::LoadTrack(_) | Effect::LoadPaused(_)) {
                         self.link.stop.store(generation, Release);
                         self.link.generation.store(generation, Release);
                         state.stop_playback(&mut Vec::new());
@@ -281,6 +282,7 @@ fn is_control(effect: &Effect) -> bool {
     matches!(
         effect,
         Effect::LoadTrack(_)
+            | Effect::LoadPaused(_)
             | Effect::Stop
             | Effect::TogglePlayback
             | Effect::SeekDeltaSec(_)
@@ -305,7 +307,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
     let mut previous = None;
     let mut publish = Instant::now();
     let mut check = Instant::now();
-    let mut ended = false;
+    let mut ended = None;
     let mut dirty = true;
     let mut pending_seek = 0i64;
     let mut queued = None;
@@ -331,12 +333,12 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
             };
             generation = seq;
             match &command {
-                Effect::LoadTrack(_) | Effect::Stop => {
+                Effect::LoadTrack(_) | Effect::LoadPaused(_) | Effect::Stop => {
                     pending_seek = 0;
                     signal.clear();
                     track = None;
                     previous = None;
-                    ended = false;
+                    ended = None;
                     notice = matches!(command, Effect::Stop).then(|| "Stopped".into());
                 }
                 Effect::SelectDevice { name } => pending_device = Some(name.clone()),
@@ -382,6 +384,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
         }
         if let Some(id) = intent.id
             && track.is_none()
+            && (!intent.paused || dirty)
         {
             match Catalog::open_reader(path)
                 .map_err(|e| e.to_string())
@@ -396,9 +399,12 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
                     }
                     track = Some(t);
                 }
+                Err(e) if intent.paused => {
+                    notice = Some(format!("Paused track unavailable: {e}"));
+                }
                 Err(e) => {
                     notice = Some(format!("Skipping track: {e}"));
-                    ended = true;
+                    ended = Some(true);
                     intent = Intent::default();
                 }
             }
@@ -442,11 +448,16 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
                                 }
                                 Err(_) if cancelled() => continue,
                                 Err(e) => {
-                                    intent.paused = true;
                                     if let Some(old) = previous.take() {
                                         intent.frame = old;
+                                        intent.paused = true;
+                                        notice = Some(format!("Seek failed: {e}"));
+                                    } else {
+                                        notice = Some(format!("Skipping track: {e}"));
+                                        intent = Intent::default();
+                                        track = None;
+                                        ended = Some(true);
                                     }
-                                    notice = Some(format!("Playback paused: {e}"));
                                 }
                             }
                         } else {
@@ -471,7 +482,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
                     player = None;
                     track = None;
                     intent = Intent::default();
-                    ended = true;
+                    ended = Some(false);
                     dirty = true;
                 }
                 Err(e) => {
@@ -481,7 +492,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
                     } else {
                         intent = Intent::default();
                         track = None;
-                        ended = true;
+                        ended = Some(true);
                         notice = Some(format!("Decode failed: {e}"));
                     }
                     player = None;
@@ -503,7 +514,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link) {
                 artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
                 album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
                 notice: notice.take(),
-                ended,
+                ended: ended.take(),
             };
             *link.snapshot.lock().unwrap() = Some(snapshot);
             dirty = false;

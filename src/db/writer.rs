@@ -822,10 +822,13 @@ pub(crate) fn relink_tracks(
         "UPDATE playlist_tracks SET track_id=?1 WHERE track_id=?2",
         (historical_track, provisional_track),
     )?;
-    tx.execute(
+    if tx.execute(
         "UPDATE queue_entries SET track_id=?1 WHERE track_id=?2",
         (historical_track, provisional_track),
-    )?;
+    )? > 0
+    {
+        tx.execute("UPDATE session SET revision=revision+1 WHERE id=1", [])?;
+    }
     tx.execute(
         "UPDATE shuffle_history SET track_id=?1 WHERE track_id=?2",
         (historical_track, provisional_track),
@@ -1181,7 +1184,7 @@ impl SharedQueue {
 /// Handle to the dedicated SQLite catalog writer thread.
 pub struct CatalogWriter {
     queue: Arc<SharedQueue>,
-    notifications: Option<mpsc::Receiver<WriteNotification>>,
+    notifications: Option<Mutex<mpsc::Receiver<WriteNotification>>>,
     next_operation: AtomicU64,
     info: WriterStartupInfo,
     backups_dir: PathBuf,
@@ -1245,7 +1248,7 @@ impl CatalogWriter {
         match startup_result {
             Ok(info) => Ok(Self {
                 queue,
-                notifications: Some(notify_rx),
+                notifications: Some(Mutex::new(notify_rx)),
                 next_operation: AtomicU64::new(1),
                 info,
                 backups_dir: backups_dir.to_path_buf(),
@@ -1265,13 +1268,9 @@ impl CatalogWriter {
     /// Take ownership of the UI post-commit / rejection notification receiver.
     #[allow(dead_code)]
     pub fn take_notifications(&mut self) -> Option<mpsc::Receiver<WriteNotification>> {
-        self.notifications.take()
-    }
-
-    /// Borrow the UI notification receiver directly (useful in tests and polling loops).
-    #[allow(dead_code)]
-    pub fn notifications(&self) -> Option<&mpsc::Receiver<WriteNotification>> {
-        self.notifications.as_ref()
+        self.notifications
+            .take()
+            .map(|rx| rx.into_inner().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Submit a non-blocking write transaction to the specified priority queue and return its
@@ -1697,6 +1696,62 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn queue_worker_restores_duplicate_entries_paused_after_reopen() {
+        use crate::app::{
+            events::{AppState, Effect, TransportStatus},
+            queue::{Client, Edit, Repeat},
+        };
+        let tmp = TempDir::new("queue");
+        let path = tmp.path.join("library.sqlite3");
+        let backups = tmp.path.join("backups");
+        let run = |writer: &CatalogWriter, seed: bool| {
+            std::thread::scope(|scope| {
+                let mut app = AppState::new_mock(String::new(), false);
+                app.live_browse = true;
+                app.queue.clear();
+                let mut worker = Client::start(scope, writer, &mut app);
+                let mut effects = vec![];
+                let mut wait = |state: &mut AppState| {
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while state.queue_state.pending.is_some() {
+                        worker.poll(state, &mut effects);
+                        assert!(std::time::Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                };
+                wait(&mut app);
+                if seed {
+                    for edit in [Edit::Start(42), Edit::Append(42), Edit::Repeat(Repeat::All)] {
+                        app.request_queue(edit);
+                        wait(&mut app);
+                    }
+                    assert_eq!(effects, [Effect::LoadTrack(42)]);
+                } else {
+                    assert_eq!(effects, [Effect::LoadPaused(42)]);
+                    assert_eq!(app.transport, TransportStatus::Paused);
+                }
+                assert_eq!(app.queue.len(), 2);
+                assert_eq!(app.queue_state.repeat, Repeat::All);
+                assert_eq!(app.playing_id, Some(app.queue[0].id));
+                [app.queue[0].id, app.queue[1].id]
+            })
+        };
+        let writer = CatalogWriter::start(&path, &backups).unwrap();
+        writer
+            .execute_sync(WritePriority::Interactive, |tx| {
+                tx.execute_batch(
+                    "INSERT INTO tracks(id,title,title_key) VALUES(42,'Orbit','orbit');",
+                )
+            })
+            .unwrap();
+        let ids = run(&writer, true);
+        writer.shutdown();
+        let writer = CatalogWriter::start(&path, &backups).unwrap();
+        assert_eq!(run(&writer, false), ids);
+        writer.shutdown();
     }
 
     #[test]

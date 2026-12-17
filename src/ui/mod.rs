@@ -234,7 +234,7 @@ where
         state,
         shutdown,
         effects,
-        (None, None, None),
+        (None, None, None, None),
     )
 }
 
@@ -244,10 +244,11 @@ fn drive<B, E>(
     state: &mut AppState,
     shutdown: &AtomicBool,
     collected_effects: &mut Vec<Effect>,
-    workers: (
+    mut workers: (
         Option<&crate::library::Library>,
         Option<&BrowseClient>,
         Option<&crate::app::playback::Client>,
+        Option<&mut crate::app::queue::Client>,
     ),
 ) -> io::Result<()>
 where
@@ -265,6 +266,9 @@ where
     );
 
     while !state.should_quit && !shutdown.load(Ordering::Relaxed) {
+        if let Some(queue) = &mut workers.3 {
+            queue.poll(state, collected_effects);
+        }
         if let Some(audio) = workers.2 {
             audio.poll(state, collected_effects);
         }
@@ -310,6 +314,7 @@ pub fn run_interactive_shell(
     mouse_enabled: bool,
     library: &crate::library::Library,
     path: &std::path::Path,
+    writer: &crate::db::writer::CatalogWriter,
 ) -> io::Result<()> {
     let mut events = CrosstermEventSource;
     let mut state = AppState::new_mock(data_root_display, mouse_enabled);
@@ -376,6 +381,7 @@ pub fn run_interactive_shell(
             last_revision: std::cell::Cell::new(0),
         };
         let audio = crate::app::playback::Client::start(scope, path, &mut state);
+        let mut queue = crate::app::queue::Client::start(scope, writer, &mut state);
         let mut guard = TerminalGuard::enter(mouse_enabled)?;
         drive(
             guard.terminal_mut(),
@@ -383,7 +389,7 @@ pub fn run_interactive_shell(
             &mut state,
             &shutdown,
             &mut effects,
-            (Some(library), Some(&worker), Some(&audio)),
+            (Some(library), Some(&worker), Some(&audio), Some(&mut queue)),
         )
     })
 }
@@ -564,6 +570,37 @@ mod tests {
     }
 
     #[test]
+    fn live_queue_shows_pending_edit_and_maps_shortcuts() {
+        use crate::app::{
+            events::RouteFrame,
+            queue::{Edit, Repeat},
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.route_stack = vec![RouteFrame::top_level(Route::Queue)];
+        app.focus = FocusPane::Content;
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        for (key, edit) in [
+            ('e', Edit::Append(1)),
+            ('r', Edit::Repeat(Repeat::All)),
+            ('J', Edit::Swap(1, 2)),
+        ] {
+            let event =
+                translate_event(press(KeyCode::Char(key)), Route::Queue, false, false, false)
+                    .unwrap();
+            reduce(&mut app, event, &mut Vec::new());
+            assert_eq!(app.queue_state.pending, Some(edit));
+            terminal.draw(|frame| render_app(&app, frame)).unwrap();
+            let text = buffer_to_text(terminal.backend().buffer());
+            assert!(
+                text.contains("Saving") && text.contains("One Summer"),
+                "{text}"
+            );
+            app.queue_state.pending = None;
+        }
+    }
+
+    #[test]
     fn live_playing_uses_endpoint_telemetry_and_stop_key() {
         use crate::app::events::{RouteFrame, TransportStatus};
         let mut app = AppState::new_mock(String::new(), false);
@@ -571,6 +608,7 @@ mod tests {
         app.route_stack = vec![RouteFrame::top_level(Route::Playing)];
         app.focus = FocusPane::Content;
         app.active_device = "Studio headphones".into();
+        app.playing_id = Some(1);
         app.signal = "44100 Hz → Shared 48000 Hz".into();
         let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
         terminal.draw(|frame| render_app(&app, frame)).unwrap();
@@ -593,7 +631,7 @@ mod tests {
             [
                 Effect::SeekDeltaSec(5),
                 Effect::SeekDeltaSec(-5),
-                Effect::LoadTrack(1),
+                Effect::TogglePlayback,
                 Effect::Stop
             ]
         );
@@ -655,16 +693,11 @@ mod tests {
         app.focus = FocusPane::Content;
         let mut effects = Vec::new();
         reduce(&mut app, AppEvent::Input(Action::Enter), &mut effects);
-        assert_eq!(effects.pop(), Some(Effect::LoadTrack(1)));
-        assert_eq!(app.queue.iter().map(|q| q.id).collect::<Vec<_>>(), [2, 1]);
-        app.restart_previous = true;
-        reduce(&mut app, AppEvent::Input(Action::PrevTrack), &mut effects);
-        assert_eq!(effects.pop(), Some(Effect::LoadTrack(1)));
-        reduce(&mut app, AppEvent::Input(Action::PrevTrack), &mut effects);
-        assert_eq!(effects.pop(), Some(Effect::LoadTrack(2)));
-        reduce(&mut app, AppEvent::TrackEnded, &mut effects);
-        reduce(&mut app, AppEvent::TrackEnded, &mut effects);
-        assert_eq!(effects, [Effect::LoadTrack(1), Effect::Stop]);
+        assert_eq!(
+            app.queue_state.pending,
+            Some(crate::app::queue::Edit::Start(1))
+        );
+        assert!(effects.is_empty());
     }
 
     #[test]

@@ -1,10 +1,6 @@
 # TermFi Implementation Progress
 
-## TF-05.4 · Interactive shared playback
-
-The live TUI now plays catalog rows, maintains a page-sized queue, shows the estimated source position and switches shared endpoints. The [AB13X recovery check](WASAPI_BACKEND.md#tf-054-recovery-check) confirmed paused USB recovery. Disconnect during active playback remains unverified.
-
-TF-05.2 through TF-05.4 verification on 2026-12-17 passed 120 binary, 7 audio contract and 18 CLI tests, strict Clippy, the harness and portable release smoke. Attached-console restoration and the silent transport test passed separately. The earlier Realtek speaker test reported 48,000 output frames, estimated source frame 44,100 and zero underruns for explicit, saved and default selections.
+**TF-06.1 (2026-12-17)** — The [persistent queue](AUDIO_ENGINE.md#tf-061-persistent-queue) restores the selected entry paused. Duplicate entries, reorder, removal, repeat and finite skipping passed automated and native queue checks. TF-06.2 is next for collections. Active-playback USB disconnect remains unverified.
 
 ## Current Status
 
