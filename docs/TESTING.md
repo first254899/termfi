@@ -1,5 +1,25 @@
 # Verification and release evidence
 
+## TF-07.1 seeded shuffle, 2026-12-18
+
+With seed zero and queue IDs 1 through 8, random mode drew 3, 6, 1, 4, 5, 7,
+2 and 8. Closing the database after Previous and reopening it preserved the
+forward history and the remaining order. An injected failure on the session
+write rolled back the draw and its history row.
+
+Both modes passed 100 seeds each with eight copies of one track by one artist.
+Each copy appeared once within eight draws. For a fixed cycle of N eligible
+entries, each new draw consumes one slot. A continuously available entry
+therefore waits at most N draws. History replay and repeat-one pause that count.
+New entries wait for the next cycle. The smart shuffle test placed a better
+candidate at slot 33 and verified it became eligible only after the first draw.
+
+All 161 automated Rust tests passed. Three audio hardware tests stayed disabled.
+The attached console restoration test passed separately. The build used rustc
+1.100.1, commit 20ddd0171, x86_64-pc-windows-msvc and Windows SDK 10.0.26100.0.
+Windows provided the seed through the existing Win32_Security_Cryptography
+feature. The SQLite and terminal crate features match TF-06.2 below.
+
 ## TF-06.3 listening history · 2026-12-17
 
 Each playback starts a new token on the first presented source frames. Pause, seek
@@ -58,7 +78,7 @@ Use deterministic pure Rust tests first, temp-directory SQLite integration tests
 
 See the [Windows harness](HARNESS.md) for automatic gates and manual commands. Hardware-free Rust coverage includes reducer play/pause, seek clamps, switching and queue edits, TestBackend route snapshots, reader errors, panic cleanup, real SQLite migrations, Thai FTS5 updates, writer drain and channel disconnect, persisted shuffle slots and repeat settings, and portable CLI startup and recovery.
 
-The integration test `tests/audio_contract.rs` generates PCM WAV and ID3 data in memory. It checks malformed inputs, actual decoding and Thai extraction. Its mock sink measures thread-local heap operations while consuming a mono i16 ring and exercises wrap, overflow, silence, generations, stop and repeat policy over a fixed shuffle order. Replace reference behavior with production operations as TF-03, TF-05, TF-06 and TF-07 land. Seeded shuffle generation, real stream callbacks, endpoint timing and device shutdown remain open.
+The integration test `tests/audio_contract.rs` generates PCM WAV and ID3 data in memory. It checks malformed inputs, actual decoding and Thai extraction. Its mock sink measures thread-local heap operations while consuming a mono i16 ring and exercises wrap, overflow, silence, generations, stop and repeat policy over a fixed shuffle order. The queue tests exercise the production shuffle generator. The mock sink cannot verify endpoint timing or device shutdown.
 
 Run `cargo test --locked --bin termfi native_windows_console_restoration_smoke -- --test-threads=1 --nocapture` in a native console. Require the explicit verified message. Headless runners can return early. This checks drop, injected error, caught panic and partial setup with original and echo-disabled modes. It needs no audio device.
 

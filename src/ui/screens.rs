@@ -605,12 +605,13 @@ fn build_route_rows(
         (Route::Queue, _) => {
             let hdr = if state.live_browse {
                 format!(
-                    "Repeat: {}   {}",
+                    "s Shuffle: {}   r Repeat: {}   {}",
+                    state.queue_state.shuffle.label(),
                     state.queue_state.repeat.label(),
                     if state.queue_state.pending.is_some() {
                         "Saving…"
                     } else {
-                        "r: change"
+                        ""
                     }
                 )
             } else if wide_cols {

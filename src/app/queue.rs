@@ -1,5 +1,6 @@
 //! The UI holds the last committed queue. A single pending edit serializes acknowledgements.
 use super::events::{AppState, Effect, MockQueueItem, Route, TransportStatus};
+use super::shuffle::{self, Mode, Step};
 use crate::db::writer::{CatalogWriter, WritePriority};
 use rusqlite::{OptionalExtension, Transaction};
 use std::{collections::HashSet, sync::mpsc, thread};
@@ -32,6 +33,8 @@ impl Repeat {
 use super::collections::{Change, Collections};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
+    Shuffle,
+    Draw(Step, HashSet<i64>),
     Collection(Change),
     Restore,
     Append(i64),
@@ -47,6 +50,7 @@ pub(crate) enum Edit {
 pub(crate) struct Queue {
     revision: i64,
     pub repeat: Repeat,
+    pub shuffle: Mode,
     pub pending: Option<Edit>,
     failed: HashSet<i64>,
     deferred_end: Option<bool>,
@@ -60,6 +64,7 @@ struct Snapshot {
     current: Option<i64>,
     revision: i64,
     repeat: Repeat,
+    shuffle: Mode,
     conflict: bool,
 }
 
@@ -75,6 +80,7 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
         "one" => Repeat::One,
         _ => return Err(rusqlite::Error::InvalidQuery),
     };
+    let mut shuffle = Mode::load(tx)?;
     let conflict = edit != Edit::Restore && revision != expected;
     let mut next = current;
     let mut revision = revision;
@@ -100,6 +106,10 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             )
         };
         match edit {
+            Edit::Shuffle => shuffle = shuffle.change(tx, current)?,
+            Edit::Draw(step, ref failed) => {
+                next = shuffle::step(tx, shuffle, current, step, repeat == Repeat::All, failed)?
+            }
             Edit::Collection(_) => {}
             Edit::Start(track) | Edit::Append(track) => {
                 let existing = if matches!(edit, Edit::Start(_)) {
@@ -155,8 +165,17 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             Edit::Repeat(value) => repeat = value,
             Edit::Restore => unreachable!(),
         }
-        let reset =
-            next != current || matches!(edit, Edit::Start(_) | Edit::Select(_) | Edit::Next(_));
+        if shuffle != Mode::Off
+            && matches!(edit, Edit::Start(_) | Edit::Select(Some(_)))
+            && let Some(id) = next
+        {
+            shuffle::record(tx, id)?;
+        }
+        let reset = next != current
+            || matches!(
+                edit,
+                Edit::Start(_) | Edit::Select(_) | Edit::Next(_) | Edit::Draw(..)
+            );
         revision = tx.query_row(
             "UPDATE session SET entry_id=?1,repeat_mode=?2,
             position_ms=CASE WHEN ?3 THEN 0 ELSE position_ms END, revision=revision+1
@@ -190,6 +209,7 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
         notice,
         rows,
         current: next,
+        shuffle,
         revision,
         repeat,
         conflict,
@@ -298,6 +318,22 @@ impl AppState {
         } else {
             self.queue_state.failed.clear();
         }
+        if self.queue_state.shuffle != Mode::Off {
+            let step = if index.is_some()
+                && ((previous && self.restart_previous)
+                    || (ended == Some(false) && self.queue_state.repeat == Repeat::One))
+            {
+                Step::Restart
+            } else if previous {
+                Step::Previous
+            } else if index.is_some() && ended.is_none() {
+                Step::Next
+            } else {
+                Step::Auto
+            };
+            self.request_queue(Edit::Draw(step, self.queue_state.failed.clone()));
+            return;
+        }
         let next = match index {
             None => self.queue.first(),
             Some(i) if previous => self.queue.get(if self.restart_previous {
@@ -347,6 +383,7 @@ impl AppState {
                 self.queue = snapshot.rows;
                 self.queue_state.revision = snapshot.revision;
                 self.queue_state.repeat = snapshot.repeat;
+                self.queue_state.shuffle = snapshot.shuffle;
                 self.status_notice = Some(
                     if snapshot.conflict {
                         "Queue changed. Reloaded, retry the edit."
@@ -388,9 +425,11 @@ impl AppState {
                     self.request_queue(Edit::Select(None));
                     return;
                 }
-                let manual = !snapshot.conflict && matches!(edit, Edit::Next(_));
+                let manual =
+                    !snapshot.conflict && matches!(edit, Edit::Next(_) | Edit::Draw(Step::Next, _));
                 let play = manual
-                    || (!snapshot.conflict && matches!(edit, Edit::Start(_) | Edit::Select(_)));
+                    || (!snapshot.conflict
+                        && matches!(edit, Edit::Start(_) | Edit::Select(_) | Edit::Draw(..)));
                 if play || before != snapshot.current {
                     if let Some(item) = self.queue.iter().find(|q| Some(q.id) == snapshot.current) {
                         self.playing_id = Some(item.id);
@@ -431,6 +470,9 @@ impl AppState {
 }
 
 #[cfg(test)]
+mod shuffle_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::events::{Action, Event, FocusPane, RouteFrame, reduce};
@@ -467,6 +509,32 @@ mod tests {
         let mut effects = vec![];
         reduce(app, Event::Input(action), &mut effects);
         assert!(effects.is_empty(), "Transport ran before commit");
+    }
+
+    #[test]
+    fn shuffle_repeat_one_holds_until_manual_next() {
+        let (mut db, mut app) = setup();
+        db.execute_batch(
+            "INSERT INTO roots VALUES(1,x'01',NULL,'Music','online');
+             INSERT INTO locations(track_id,root_id,rel,parent,size,mtime_ticks,seen_gen,state)
+             SELECT id,1,CAST(id AS BLOB),x'',1,0,1,'present' FROM tracks;",
+        )
+        .unwrap();
+        for edit in [Edit::Start(42), Edit::Append(73), Edit::Repeat(Repeat::One)] {
+            app.request_queue(edit);
+            commit(&mut db, &mut app);
+        }
+        input(&mut app, Action::CycleShuffle);
+        assert!(commit(&mut db, &mut app).is_empty());
+        app.queue_step(false, Some(false));
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
+        input(&mut app, Action::NextTrack);
+        assert_eq!(commit(&mut db, &mut app), [Effect::Advance(Some(73))]);
+        input(&mut app, Action::CycleShuffle);
+        commit(&mut db, &mut app);
+        input(&mut app, Action::CycleShuffle);
+        commit(&mut db, &mut app);
+        assert_eq!(app.queue_state.shuffle, Mode::Off);
     }
 
     #[test]

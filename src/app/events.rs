@@ -303,6 +303,7 @@ pub enum Action {
     TogglePlayPause,
     Enqueue,
     CycleRepeat,
+    CycleShuffle,
     Stop,
     NextTrack,
     PrevTrack,
@@ -1113,6 +1114,11 @@ impl AppState {
             }
             if context_route == Route::Queue {
                 bindings.push(KeyBinding {
+                    keys: "s",
+                    description: "Shuffle off / random / smart",
+                    scope: "Queue",
+                });
+                bindings.push(KeyBinding {
                     keys: "r",
                     description: "Repeat off / all / one",
                     scope: "Queue",
@@ -1759,6 +1765,9 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
         }
         Action::Stop if state.live_browse => state.queue_stop(effects),
         Action::Stop => state.stop_playback(effects),
+        Action::CycleShuffle if state.live_browse && state.current_route() == Route::Queue => {
+            state.request_queue(Edit::Shuffle);
+        }
         Action::CycleRepeat if state.live_browse && state.current_route() == Route::Queue => {
             state.request_queue(Edit::Repeat(state.queue_state.repeat.next()));
         }

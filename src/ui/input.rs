@@ -154,6 +154,7 @@ fn translate_key(
         KeyCode::Char('/') if !is_repeat => Some(Action::OpenSearch),
         KeyCode::Char('?') if !is_repeat => Some(Action::OpenHelp),
         KeyCode::Char('a') if !is_repeat => Some(Action::OpenContextMenu),
+        KeyCode::Char('s') if !is_repeat && route == Route::Queue => Some(Action::CycleShuffle),
         KeyCode::Char('s') if !is_repeat => Some(Action::CycleSort),
         KeyCode::Char('r') if !is_repeat && route == Route::Queue => Some(Action::CycleRepeat),
         KeyCode::Char('r') if !is_repeat => Some(Action::Scan),

@@ -583,6 +583,7 @@ mod tests {
         for (key, edit) in [
             ('e', Edit::Append(1)),
             ('r', Edit::Repeat(Repeat::All)),
+            ('s', Edit::Shuffle),
             ('J', Edit::Swap(1, 2)),
         ] {
             let event =
