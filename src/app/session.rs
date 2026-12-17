@@ -66,13 +66,20 @@ impl Session {
                 } else {
                     "defaults"
                 };
-                preferences::warn(state, format!("{e}. Using {source}. File preserved."));
+                preferences::warn(
+                    state,
+                    format!(
+                        "Playback disabled. Repair config.toml and restart. {e}. Using {source}. File preserved."
+                    ),
+                );
                 backup.as_ref().map_or(&defaults, |f| &f.prefs)
             }
         };
         prefs.apply(state);
         let device = prefs.output.device().to_owned();
-        let blocked = if let Err(e) = prefs.output.shared() {
+        let blocked = if file.is_err() {
+            true
+        } else if let Err(e) = prefs.output.shared() {
             preferences::warn(state, e.to_string());
             true
         } else {

@@ -177,7 +177,7 @@ impl Preferences {
             .entry("amber".into())
             .or_insert_with(|| BTreeMap::from([("accent".into(), Swatch::Rgb([255, 180, 64]))]));
         state.settings[1].value = if self.mouse { "On" } else { "Off" }.into();
-        state.settings[2].value = self.dsp.replay_gain.clone();
+        state.settings.retain(|row| row.key != "ReplayGain");
         state
             .eq_presets
             .insert("Flat".into(), state.eq_bands.clone());

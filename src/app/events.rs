@@ -1034,6 +1034,19 @@ impl AppState {
         }
     }
 
+    pub fn routes(&self) -> impl Iterator<Item = Route> + use<> {
+        let live = self.live_browse;
+        Route::ALL
+            .into_iter()
+            .filter(move |r| !live || !matches!(r, Route::Equalizer | Route::Spectrum))
+    }
+
+    pub fn nav_index(&self) -> usize {
+        self.routes()
+            .position(|r| r.index() == self.nav_selected)
+            .unwrap_or(0)
+    }
+
     pub fn current_frame(&self) -> &RouteFrame {
         self.route_stack
             .last()
@@ -1092,6 +1105,14 @@ impl AppState {
         let q = self.help_filter.trim().to_lowercase();
         let mut bindings = live_key_bindings(context_route, context_ctx);
         if self.live_browse {
+            bindings.retain(|b| b.keys != "a");
+            if context_route == Route::Library {
+                bindings.push(KeyBinding {
+                    keys: "a",
+                    description: "Add library root",
+                    scope: "Library",
+                });
+            }
             if context_route == Route::Playlists {
                 bindings.push(KeyBinding {
                     keys: "E",
@@ -1867,6 +1888,8 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.dirty = true;
             }
         }
+        Action::OpenContextMenu if state.live_browse && state.current_route() != Route::Library => {
+        }
         Action::OpenContextMenu => {
             let prior_focus = state.focus;
             if state.current_route() == Route::Library {
@@ -2302,10 +2325,12 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
 fn move_selection(state: &mut AppState, delta: isize, effects: &mut Vec<Effect>) {
     match state.focus {
         FocusPane::Nav => {
-            let max = Route::ALL.len() - 1;
-            let next = (state.nav_selected as isize + delta).clamp(0, max as isize) as usize;
-            if next != state.nav_selected {
-                state.switch_top_level_route(Route::ALL[next], effects);
+            let max = state.routes().count() - 1;
+            let next = state.nav_index().saturating_add_signed(delta).min(max);
+            if let Some(route) = state.routes().nth(next)
+                && route != state.current_route()
+            {
+                state.switch_top_level_route(route, effects);
             }
         }
         FocusPane::Content => {

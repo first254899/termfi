@@ -1,5 +1,22 @@
 # Verification and release evidence
 
+## TF-07.2 MVP follow-up, 2026-12-18
+
+With the same Windows toolchain and locked features as the session build,
+an invalid volume alongside strict output and a permissive backup left a
+silent track paused. A future config version also disabled playback.
+Regression tests cover completion during pause and seek, stale completion
+after replacement, live navigation and stale playlist revisions.
+
+Run `cargo test --release --locked --bin termfi large_queue_profile -- --ignored --nocapture`.
+On Balanced power, the test selects successive entries in a 10,000-entry
+in-memory SQLite queue and draws to a 100×26 Ratatui test terminal. After
+one warmup, 100 samples gave median / p95 / maximum of 4.385 / 6.325 / 7.417 ms
+before and 0.541 / 0.788 / 1.013 ms after limiting row formatting and
+reusing unchanged queue rows. This excludes disk, worker scheduling, audio
+and physical terminal latency. Restore still loads full collections and
+structural changes still reload the affected list or queue.
+
 ## TF-07.2 session restore, 2026-12-18
 
 The locked Windows x64 MSVC build used rustc 1.100.1, commit 20ddd0171,

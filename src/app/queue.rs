@@ -30,7 +30,7 @@ impl Repeat {
     }
 }
 
-use super::collections::{Change, Collections};
+use super::collections::{Change, Update};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
     Shuffle,
@@ -59,9 +59,9 @@ pub(crate) struct Queue {
 
 struct Snapshot {
     position_ms: u64,
-    collections: Option<Collections>,
+    collections: Option<Update>,
     notice: Option<&'static str>,
-    rows: Vec<MockQueueItem>,
+    rows: Option<Vec<MockQueueItem>>,
     current: Option<i64>,
     revision: i64,
     repeat: Repeat,
@@ -87,12 +87,15 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
     let mut revision = revision;
     let mut notice = None;
     let before = tx.total_changes();
-    if !conflict && let Edit::Collection(change) = &edit {
+    let collections = if conflict || edit == Edit::Restore {
+        Update::load(tx, None)?
+    } else if let Edit::Collection(change) = &edit {
         notice = Some(change.apply(tx)?);
-    }
-    let collections = matches!(edit, Edit::Restore | Edit::Collection(_))
-        .then(|| Collections::load(tx))
-        .transpose()?;
+        // Stale or rejected edits need a fresh snapshot, not a local delta.
+        Update::load(tx, (tx.total_changes() > before).then_some(change))?
+    } else {
+        None
+    };
     if !conflict
         && edit != Edit::Restore
         && (!matches!(edit, Edit::Collection(_))
@@ -185,26 +188,40 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             |r| r.get(0),
         )?;
     }
-    let mut stmt = tx.prepare(
-        "SELECT q.id,q.track_id,t.title FROM queue_entries q
+    let rows = if conflict
+        || matches!(
+            edit,
+            Edit::Restore
+                | Edit::Start(_)
+                | Edit::Append(_)
+                | Edit::Remove(_)
+                | Edit::Swap(..)
+                | Edit::Collection(Change::Enqueue(_))
+        ) {
+        let mut stmt = tx.prepare(
+            "SELECT q.id,q.track_id,t.title FROM queue_entries q
         JOIN tracks t ON t.id=q.track_id ORDER BY q.pos",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            let id = r.get(0)?;
-            Ok(MockQueueItem {
-                id,
-                track_id: r.get(1)?,
-                title: r.get(2)?,
-                artist: String::new(),
-                state: if Some(id) == next {
-                    "Current"
-                } else {
-                    "Queued"
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id = r.get(0)?;
+                Ok(MockQueueItem {
+                    id,
+                    track_id: r.get(1)?,
+                    title: r.get(2)?,
+                    artist: String::new(),
+                    state: if Some(id) == next {
+                        "Current"
+                    } else {
+                        "Queued"
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Some(rows)
+    } else {
+        None
+    };
     let position_ms=tx.query_row(
         "SELECT max(0,min(s.position_ms,CASE WHEN t.duration_ms>0 THEN t.duration_ms-1 ELSE s.position_ms END))
          FROM session s LEFT JOIN queue_entries q ON q.id=s.entry_id LEFT JOIN tracks t ON t.id=q.track_id WHERE s.id=1",
@@ -386,7 +403,9 @@ impl AppState {
             Ok(snapshot) => {
                 let selected = self.current_frame().selected;
                 let bookmark = self.queue.get(selected).map(|q| q.id);
-                self.queue = snapshot.rows;
+                if let Some(rows) = snapshot.rows {
+                    self.queue = rows;
+                }
                 self.queue_state.revision = snapshot.revision;
                 self.queue_state.repeat = snapshot.repeat;
                 self.queue_state.shuffle = snapshot.shuffle;
@@ -398,11 +417,11 @@ impl AppState {
                     }
                     .into(),
                 );
+                if let Some(msg) = snapshot.notice {
+                    self.status_notice = Some(msg.into());
+                }
                 if let Some(collections) = snapshot.collections {
-                    self.collections = collections;
-                    if let Some(msg) = snapshot.notice {
-                        self.status_notice = Some(msg.into());
-                    }
+                    self.collections.merge(collections);
                     if matches!(self.current_route(), Route::Playlists | Route::Favorites)
                         || self.open_playlist().is_some()
                     {
@@ -517,6 +536,81 @@ mod tests {
         let mut effects = vec![];
         reduce(app, Event::Input(action), &mut effects);
         assert!(effects.is_empty(), "Transport ran before commit");
+    }
+
+    #[test]
+    fn collection_updates_preserve_unrelated_lists_and_reload_stale_edits() {
+        let (mut db, mut app) = setup();
+        for name in ["First", "Second"] {
+            app.request_queue(Edit::Collection(Change::Create(name.into())));
+            commit(&mut db, &mut app);
+        }
+        let key = app.collections.lists[0].key;
+        for change in [
+            Change::Add(key, 42),
+            Change::Favorite(73, true),
+            Change::Delete(key),
+        ] {
+            app.request_queue(Edit::Collection(change));
+            commit(&mut db, &mut app);
+        }
+        assert_eq!(app.collections.lists.len(), 2);
+        assert_eq!(app.collections.lists[0].entries[0].track, 42);
+        assert_eq!(app.collections.favorites[0].track, 73);
+        assert!(app.status_notice.unwrap().contains("Reloaded"));
+    }
+
+    #[test]
+    fn live_navigation_skips_unavailable_screens_and_actions() {
+        let (_, mut app) = setup();
+        app.focus = FocusPane::Nav;
+        app.route_stack = vec![RouteFrame::top_level(Route::Recent)];
+        app.nav_selected = Route::Recent.index();
+        let mut effects = vec![];
+        reduce(&mut app, Event::Input(Action::MoveDown), &mut effects);
+        assert_eq!(app.current_route(), Route::Devices);
+        reduce(
+            &mut app,
+            Event::Input(Action::OpenContextMenu),
+            &mut effects,
+        );
+        assert!(app.modal.is_none());
+        reduce(&mut app, Event::Input(Action::MoveUp), &mut effects);
+        assert_eq!(app.current_route(), Route::Recent);
+    }
+
+    #[test]
+    #[ignore = "manual release timing"]
+    fn large_queue_profile() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::time::Instant;
+        let (mut db, mut app) = setup();
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+            INSERT INTO queue_entries SELECT i+1,42,i FROM n",
+        )
+        .unwrap();
+        app.request_queue(Edit::Restore);
+        commit(&mut db, &mut app);
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        let mut samples = Vec::new();
+        for id in 1..=101 {
+            let start = Instant::now();
+            app.request_queue(Edit::Select(Some(id)));
+            commit(&mut db, &mut app);
+            terminal
+                .draw(|f| crate::ui::screens::render_app(&app, f))
+                .unwrap();
+            if id != 1 {
+                samples.push(start.elapsed());
+            }
+        }
+        assert_eq!(app.playing_id, Some(101));
+        samples.sort();
+        eprintln!(
+            "select + draw p50 {:?} p95 {:?} max {:?}",
+            samples[49], samples[94], samples[99]
+        );
     }
 
     #[test]

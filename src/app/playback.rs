@@ -156,7 +156,6 @@ struct Snapshot {
     artist: String,
     album: String,
     notice: Option<String>,
-    ended: Option<bool>,
 }
 
 #[derive(Default)]
@@ -166,6 +165,9 @@ struct Link {
     stop: AtomicU64,
     volume: AtomicU8,
     snapshot: Mutex<Option<Snapshot>>,
+    // Progress is replaceable. Completion survives seeks, pauses and device changes.
+    ended: Mutex<Option<(u64, bool)>>,
+    replacement: AtomicU64,
 }
 
 pub struct Client {
@@ -286,12 +288,15 @@ impl Client {
             state.active_device = s.endpoint;
             state.signal = s.signal;
             state.dirty = true;
-            if let Some(failed) = s.ended {
-                reduce(state, Event::TrackEnded { failed }, effects);
-            }
             if let Some(message) = s.notice {
                 state.status_notice = Some(message);
             }
+        }
+        if let Some((generation, failed)) = self.link.ended.lock().unwrap().take()
+            && generation >= self.link.replacement.load(Acquire)
+            && !effects.iter().any(replaces_track)
+        {
+            reduce(state, Event::TrackEnded { failed }, effects);
         }
         if let Some(session) = &self.session {
             session.poll(
@@ -309,13 +314,13 @@ impl Client {
                 self.link.volume.store(*v, Release);
             } else if is_control(effect) {
                 let generation = self.link.generation.load(Acquire) + 1;
+                if replaces_track(effect) {
+                    self.link.replacement.store(generation, Release);
+                }
                 if matches!(effect, Effect::Stop) {
                     self.link.stop.store(generation, Release);
                 } else if let Err(error) = self.send.try_send((generation, effect.clone())) {
-                    if matches!(
-                        effect,
-                        Effect::LoadTrack(_) | Effect::LoadPaused(..) | Effect::Advance(_)
-                    ) {
+                    if replaces_track(effect) {
                         self.link.stop.store(generation, Release);
                         self.link.generation.store(generation, Release);
                         state.clear_playback();
@@ -342,17 +347,19 @@ impl Client {
     }
 }
 
-fn is_control(effect: &Effect) -> bool {
+fn replaces_track(effect: &Effect) -> bool {
     matches!(
         effect,
-        Effect::LoadTrack(_)
-            | Effect::Advance(_)
-            | Effect::LoadPaused(..)
-            | Effect::Stop
-            | Effect::TogglePlayback
-            | Effect::SeekDeltaSec(_)
-            | Effect::SelectDevice { .. }
+        Effect::LoadTrack(_) | Effect::LoadPaused(..) | Effect::Advance(_) | Effect::Stop
     )
+}
+
+fn is_control(effect: &Effect) -> bool {
+    replaces_track(effect)
+        || matches!(
+            effect,
+            Effect::TogglePlayback | Effect::SeekDeltaSec(_) | Effect::SelectDevice { .. }
+        )
 }
 
 fn run(
@@ -446,6 +453,14 @@ fn run(
                 _ => {}
             }
             intent.command(&command);
+            if saves.blocked && intent.id.is_some() {
+                if !intent.paused {
+                    notice =
+                        Some("Playback disabled. Check output preferences and restart.".into());
+                }
+                intent.paused = true;
+                previous = None;
+            }
             dirty = true;
             continue;
         }
@@ -515,6 +530,7 @@ fn run(
         }
         let now = Instant::now();
         if let Some(t) = &track
+            && !saves.blocked
             && player.is_none()
             && intent.retry.is_none_or(|deadline| now >= deadline)
             && (!intent.paused || intent.retry.is_some() || now >= check || previous.is_some())
@@ -585,7 +601,7 @@ fn run(
             }
             match result {
                 Ok(false) => {}
-                _ if cancelled() => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted && cancelled() => continue,
                 Ok(true) => {
                     player = None;
                     track = None;
@@ -618,8 +634,9 @@ fn run(
             save_cursor = false;
             checkpoint_ms = ms;
         }
-        if let Some(failed) = ended {
+        if let Some(failed) = ended.take() {
             history.save(if failed { "error" } else { "ended" });
+            *link.ended.lock().unwrap() = Some((generation, failed));
         }
         if dirty || (player.is_some() && Instant::now() >= publish) {
             let rate = u64::from(intent.rate.max(1));
@@ -636,7 +653,6 @@ fn run(
                 artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
                 album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
                 notice: notice.take(),
-                ended: ended.take(),
             };
             *link.snapshot.lock().unwrap() = Some(snapshot);
             dirty = false;
@@ -657,6 +673,33 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_survives_controls_but_never_replaces_a_new_track() {
+        let (send, _receive) = mpsc::sync_channel(4);
+        let (_, devices) = mpsc::sync_channel(1);
+        let client = Client {
+            session: None,
+            send,
+            devices,
+            link: Arc::default(),
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.playing_id = Some(app.queue[0].id);
+        *client.link.ended.lock().unwrap() = Some((0, false));
+        client.poll(&mut app, &mut vec![Effect::TogglePlayback]);
+        assert!(app.queue_state.pending.take().is_some());
+        client.poll(&mut app, &mut vec![Effect::LoadTrack(9)]);
+        *client.link.ended.lock().unwrap() = Some((1, true));
+        client.poll(&mut app, &mut vec![]);
+        assert!(app.queue_state.pending.is_none());
+        *client.link.ended.lock().unwrap() = Some((2, true));
+        client.poll(&mut app, &mut vec![Effect::SeekDeltaSec(5)]);
+        assert!(app.queue_state.pending.take().is_some());
+        client.poll(&mut app, &mut vec![]);
+        assert!(app.queue_state.pending.is_none());
+    }
 
     #[test]
     fn saturated_commands_cannot_block_stop() {

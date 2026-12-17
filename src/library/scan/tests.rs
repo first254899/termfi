@@ -490,21 +490,61 @@ fn session_recovers_malformed_preferences_without_overwriting_them() {
     let f = Fixture::new();
     let config = f.temp.0.join("config.toml");
     let db = f.temp.0.join("library.sqlite3");
-    fs::write(&config, "[broken").unwrap();
-    fs::write(
-        f.temp.0.join("config.toml.bak"),
-        "version=1\nvolume=25\n[output]\nstrict=true",
-    )
-    .unwrap();
+    fs::write(f.root.path.join("blocked.wav"), silent_wav(2)).unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().0);
+    let track = f.count("SELECT id FROM tracks");
+    let invalid = "version=1\nvolume=500\n[output]\nstrict=true";
+    fs::write(&config, invalid).unwrap();
+    fs::write(f.temp.0.join("config.toml.bak"), "version=1\nvolume=25").unwrap();
     std::thread::scope(|scope| {
         let mut app = AppState::new_mock(String::new(), false);
         let client = Client::start(scope, &db, &mut app, &f.writer);
         assert_eq!(app.volume, 25);
         assert!(app.status_notice.as_ref().unwrap().contains("disabled"));
+        app.status_notice = None;
+        client.poll(&mut app, &mut vec![Effect::LoadTrack(track)]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !app
+            .status_notice
+            .as_deref()
+            .is_some_and(|s| s.contains("Playback disabled"))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                app.status_notice
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            client.poll(&mut app, &mut vec![]);
+        }
+        assert_eq!(app.transport, crate::app::events::TransportStatus::Paused);
         app.volume = 40;
         client.poll(&mut app, &mut vec![Effect::SetVolume(40)]);
     });
-    assert_eq!(fs::read_to_string(config).unwrap(), "[broken");
+    assert_eq!(fs::read_to_string(config).unwrap(), invalid);
+}
+
+#[test]
+fn future_preferences_disable_playback_even_without_backup() {
+    use crate::app::{events::AppState, playback::Client};
+    let f = Fixture::new();
+    fs::write(f.temp.0.join("config.toml"), "version=999").unwrap();
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        let _client = Client::start(
+            scope,
+            &f.temp.0.join("library.sqlite3"),
+            &mut app,
+            &f.writer,
+        );
+        assert!(
+            app.status_notice
+                .as_ref()
+                .unwrap()
+                .contains("Playback disabled")
+        );
+        assert!(app.settings.iter().all(|row| row.key != "ReplayGain"));
+    });
 }
 
 #[test]

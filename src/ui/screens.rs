@@ -108,8 +108,8 @@ fn render_narrow_nav(state: &AppState, frame: &mut Frame, area: Rect) {
         &format!(
             "{tag} >{} ({}/{})",
             route.rail_label(),
-            route.index() + 1,
-            Route::ALL.len()
+            state.nav_index() + 1,
+            state.routes().count()
         ),
         area.width as usize,
     );
@@ -143,7 +143,7 @@ fn render_rail_nav(state: &AppState, frame: &mut Frame, area: Rect) {
     }
 
     let visible = inner.height as usize;
-    let active_idx = state.current_route().index();
+    let active_idx = state.nav_index();
     let start = if active_idx >= visible {
         active_idx + 1 - visible
     } else {
@@ -151,8 +151,8 @@ fn render_rail_nav(state: &AppState, frame: &mut Frame, area: Rect) {
     };
     let max_w = inner.width as usize;
 
-    let lines: Vec<Line> = Route::ALL
-        .iter()
+    let lines: Vec<Line> = state
+        .routes()
         .enumerate()
         .skip(start)
         .take(visible)
@@ -286,7 +286,14 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
         )));
     }
 
-    let (header, rows, footer) = build_route_rows(state, max_w);
+    let paged = state.live_browse
+        && (matches!(
+            current.route,
+            Route::Queue | Route::Favorites | Route::Playlists
+        ) || matches!(current.context, RouteContext::PlaylistEntries { .. }));
+    let start = if paged { current.scroll_offset } else { 0 };
+    let limit = if paged { max_rows } else { usize::MAX };
+    let (header, rows, footer) = build_route_rows(state, max_w, start, limit);
     if let Some(hdr) = header {
         lines.push(Line::from(Span::styled(
             truncate_to_width(&hdr, max_w),
@@ -296,10 +303,10 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
 
     let reserved = lines.len() + usize::from(footer.is_some());
     let list_budget = max_rows.saturating_sub(reserved);
-    let offset = current.scroll_offset.min(rows.len());
+    let offset = current.scroll_offset - start;
 
     for (idx, row_text) in rows.into_iter().enumerate().skip(offset).take(list_budget) {
-        let selected = idx == current.selected;
+        let selected = idx + start == current.selected;
         let prefix = if selected { "> " } else { "  " };
         let rendered = truncate_to_width(&format!("{prefix}{row_text}"), max_w);
         let style = if selected && focused {
@@ -344,6 +351,8 @@ fn search_header(state: &AppState) -> String {
 fn build_route_rows(
     state: &AppState,
     max_w: usize,
+    start: usize,
+    limit: usize,
 ) -> (Option<String>, Vec<String>, Option<String>) {
     let wide_cols = max_w >= 46;
     let current = state.current_frame();
@@ -357,6 +366,8 @@ fn build_route_rows(
                         .collections
                         .lists
                         .iter()
+                        .skip(start)
+                        .take(limit)
                         .map(|p| format!("{} · {}", clean(&p.name), p.entries.len()))
                         .collect(),
                     Some("n: new  e: rename  Del: delete  E: enqueue".into()),
@@ -369,6 +380,8 @@ fn build_route_rows(
                         .collections
                         .favorites
                         .iter()
+                        .skip(start)
+                        .take(limit)
                         .map(|f| clean(&f.title))
                         .collect(),
                     Some("f: remove  a: add to playlist  e: enqueue".into()),
@@ -378,7 +391,12 @@ fn build_route_rows(
                 return (
                     Some("Playlist order".into()),
                     state.open_playlist().map_or_else(Vec::new, |p| {
-                        p.entries.iter().map(|e| clean(&e.title)).collect()
+                        p.entries
+                            .iter()
+                            .skip(start)
+                            .take(limit)
+                            .map(|e| clean(&e.title))
+                            .collect()
                     }),
                     Some("J/K: move  Del: remove  e: enqueue  f: favorite".into()),
                 );
@@ -646,6 +664,8 @@ fn build_route_rows(
                 .queue
                 .iter()
                 .enumerate()
+                .skip(start)
+                .take(limit)
                 .map(|(idx, q)| {
                     if state.live_browse {
                         let mark = if Some(q.id) == state.playing_id {
@@ -806,7 +826,18 @@ fn build_route_rows(
                     )
                 })
                 .collect();
-            (Some(hdr), rows, Some("Enter: toggle setting".to_string()))
+            (
+                Some(hdr),
+                rows,
+                Some(
+                    if state.live_browse {
+                        "Enter: change theme or mouse"
+                    } else {
+                        "Enter: toggle setting"
+                    }
+                    .to_string(),
+                ),
+            )
         }
         (Route::Help, _) => {
             let cursor = if state.help_editing { "_" } else { "" };
