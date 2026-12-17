@@ -37,6 +37,7 @@ pub(crate) enum Edit {
     Append(i64),
     Start(i64),
     Select(Option<i64>),
+    Next(Option<i64>),
     Swap(i64, i64),
     Remove(i64),
     Repeat(Repeat),
@@ -123,7 +124,7 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
                     next = Some(id);
                 }
             }
-            Edit::Select(id) => next = id,
+            Edit::Select(id) | Edit::Next(id) => next = id,
             Edit::Swap(a, b) => {
                 let pos = |id: i64| {
                     tx.query_row("SELECT pos FROM queue_entries WHERE id=?1", [id], |r| {
@@ -154,7 +155,8 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             Edit::Repeat(value) => repeat = value,
             Edit::Restore => unreachable!(),
         }
-        let reset = next != current || matches!(edit, Edit::Start(_) | Edit::Select(_));
+        let reset =
+            next != current || matches!(edit, Edit::Start(_) | Edit::Select(_) | Edit::Next(_));
         revision = tx.query_row(
             "UPDATE session SET entry_id=?1,repeat_mode=?2,
             position_ms=CASE WHEN ?3 THEN 0 ELSE position_ms END, revision=revision+1
@@ -318,7 +320,12 @@ impl AppState {
                     .find(|q| !self.queue_state.failed.contains(&q.id))
             }
         };
-        self.request_queue(Edit::Select(next.map(|q| q.id)));
+        let id = next.map(|q| q.id);
+        self.request_queue(if index.is_some() && !previous && ended.is_none() {
+            Edit::Next(id)
+        } else {
+            Edit::Select(id)
+        });
     }
 
     fn finish_queue(
@@ -381,7 +388,9 @@ impl AppState {
                     self.request_queue(Edit::Select(None));
                     return;
                 }
-                let play = !snapshot.conflict && matches!(edit, Edit::Start(_) | Edit::Select(_));
+                let manual = !snapshot.conflict && matches!(edit, Edit::Next(_));
+                let play = manual
+                    || (!snapshot.conflict && matches!(edit, Edit::Start(_) | Edit::Select(_)));
                 if play || before != snapshot.current {
                     if let Some(item) = self.queue.iter().find(|q| Some(q.id) == snapshot.current) {
                         self.playing_id = Some(item.id);
@@ -394,11 +403,18 @@ impl AppState {
                         self.restart_previous = false;
                         if play {
                             self.transport = TransportStatus::Idle;
-                            effects.push(Effect::LoadTrack(item.track_id));
+                            effects.push(if manual {
+                                Effect::Advance(Some(item.track_id))
+                            } else {
+                                Effect::LoadTrack(item.track_id)
+                            });
                         } else {
                             self.transport = TransportStatus::Paused;
                             effects.push(Effect::LoadPaused(item.track_id));
                         }
+                    } else if manual {
+                        self.clear_playback();
+                        effects.push(Effect::Advance(None));
                     } else {
                         self.stop_playback(effects);
                     }
@@ -491,7 +507,7 @@ mod tests {
         app.queue_step(false, Some(false));
         assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(42)]);
         input(&mut app, Action::NextTrack);
-        assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(73)]);
+        assert_eq!(commit(&mut db, &mut app), [Effect::Advance(Some(73))]);
         app.restart_previous = true;
         input(&mut app, Action::PrevTrack);
         assert_eq!(commit(&mut db, &mut app), [Effect::LoadTrack(73)]);

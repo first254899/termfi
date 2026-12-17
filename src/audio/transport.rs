@@ -7,6 +7,7 @@ use std::io;
 use std::path::Path;
 
 pub(crate) struct Playback {
+    accounted: u64,
     endpoint: Endpoint,
     decoder: Decoder,
     dsp: Dsp,
@@ -36,6 +37,7 @@ impl Playback {
             .clone();
         let dsp = Dsp::new(&format, endpoint.rate, endpoint.channels, volume)?;
         Ok(Self {
+            accounted: start,
             endpoint,
             decoder,
             dsp,
@@ -61,9 +63,9 @@ impl Playback {
         )
     }
 
-    pub(crate) fn cursor(&mut self) -> u64 {
+    pub(crate) fn progress(&mut self) -> (u64, u64) {
         let _ = self.endpoint.out.poll();
-        self.endpoint.out.clock.source_position(self.rate())
+        progress(&self.endpoint.out.clock, self.rate(), &mut self.accounted)
     }
 
     pub(crate) fn lost(&self) -> bool {
@@ -97,6 +99,31 @@ impl Playback {
         }
         Ok(false)
     }
+}
+
+fn progress(clock: &Clock, rate: u32, accounted: &mut u64) -> (u64, u64) {
+    let cursor = clock.source_position(rate);
+    let delta = cursor.saturating_sub(*accounted);
+    *accounted = cursor;
+    (cursor, delta)
+}
+
+#[test]
+fn history_presentation_clock_excludes_seek_and_underrun() {
+    let mut heard = 0;
+    for origin in [0, 480000, 12000] {
+        let (mut feed, mut render, mut clock) =
+            delivery::stream(48000, 480, vec![0], 7, origin).unwrap();
+        let mut accounted = origin;
+        assert_eq!(feed.write(&[1; 4800]), Some(4800));
+        assert_eq!(render.fill(&mut [0; 5280], false), 4800);
+        for device in [0, 80, 80, 4800, 5280] {
+            clock.advance(device);
+            heard += progress(&clock, 44100, &mut accounted).1;
+        }
+        assert_eq!(accounted, origin + 4410);
+    }
+    assert_eq!(heard, 13230);
 }
 
 impl Drop for Playback {

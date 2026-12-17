@@ -380,7 +380,7 @@ pub fn run_interactive_shell(
             revision,
             last_revision: std::cell::Cell::new(0),
         };
-        let audio = crate::app::playback::Client::start(scope, path, &mut state);
+        let audio = crate::app::playback::Client::start(scope, path, &mut state, writer);
         let mut queue = crate::app::queue::Client::start(scope, writer, &mut state);
         let mut guard = TerminalGuard::enter(mouse_enabled)?;
         drive(
