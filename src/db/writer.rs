@@ -1699,6 +1699,123 @@ mod tests {
     }
 
     #[test]
+    fn collections_keyboard_reopen_and_revision_conflict() {
+        use crate::app::{
+            events::{AppState, FocusPane, Route, RouteFrame, reduce},
+            queue::Client,
+        };
+        use crate::ui::{input::translate_event, screens::render_app};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{Terminal, backend::TestBackend};
+        let tmp = TempDir::new("collections");
+        for seed in [true, false] {
+            let writer =
+                CatalogWriter::start(&tmp.path.join("library.sqlite3"), &tmp.path.join("backups"))
+                    .unwrap();
+            if seed {
+                writer.execute_sync(WritePriority::Interactive,|tx|tx.execute_batch(
+                    "INSERT INTO tracks(id,title,title_key) VALUES(42,'Same','same'),(73,'Same','same');
+                     INSERT INTO queue_entries(track_id,pos) VALUES(42,0),(73,1);")).unwrap();
+            }
+            std::thread::scope(|scope| {
+                let mut app = AppState::new_mock(String::new(), false);
+                app.live_browse = true;
+                app.focus = FocusPane::Content;
+                let route =
+                    |app: &mut AppState, r| app.route_stack = vec![RouteFrame::top_level(r)];
+                route(&mut app, Route::Playlists);
+                let mut worker = Client::start(scope, &writer, &mut app);
+                let mut keys = |app: &mut AppState, text: &str| {
+                    let mut effects = vec![];
+                    for ch in text.chars().map(Some).chain([None]) {
+                        if let Some(c) = ch {
+                            let code = match c {
+                                '\n' => KeyCode::Enter,
+                                '~' => KeyCode::Delete,
+                                '!' => KeyCode::Esc,
+                                _ => KeyCode::Char(c),
+                            };
+                            let ev = translate_event(
+                                Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                                app.current_route(),
+                                app.is_text_input_active(),
+                                app.modal.is_some(),
+                                false,
+                            )
+                            .unwrap();
+                            reduce(app, ev, &mut effects);
+                        }
+                        let until = std::time::Instant::now() + Duration::from_secs(5);
+                        while app.queue_state.pending.is_some() {
+                            worker.poll(app, &mut effects);
+                            assert!(std::time::Instant::now() < until);
+                            std::thread::yield_now();
+                        }
+                    }
+                };
+                keys(&mut app, "");
+                if seed {
+                    keys(&mut app, "n  \n");
+                    assert!(app.collections.lists.is_empty());
+                    keys(&mut app, "nMix\nnmix\n");
+                    assert_eq!(app.collections.lists.len(), 1);
+                    keys(&mut app, "Ee");
+                    assert_eq!(app.queue.len(), 2);
+                    for w in [100, 55] {
+                        let mut terminal = Terminal::new(TestBackend::new(w, 22)).unwrap();
+                        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+                    }
+                    keys(&mut app, "2\n");
+                    route(&mut app, Route::Queue);
+                    keys(&mut app, "aMix2\naMix2\njfaMix2\n");
+                    route(&mut app, Route::Playlists);
+                    keys(&mut app, "\nJ");
+                    assert_eq!(app.current_frame().selected, 1);
+                    keys(&mut app, "J");
+                    assert_eq!(app.current_frame().selected, 2);
+                    keys(&mut app, "~KaMix2\n");
+                }
+                let pl = &app.collections.lists[0];
+                assert_eq!(pl.name, "Mix2");
+                assert_eq!(
+                    pl.entries.iter().map(|e| e.track).collect::<Vec<_>>(),
+                    [73, 42, 73]
+                );
+                assert_eq!(
+                    app.collections
+                        .favorites
+                        .iter()
+                        .map(|e| e.track)
+                        .collect::<Vec<_>>(),
+                    [73]
+                );
+                if !seed {
+                    keys(&mut app, "E");
+                    assert_eq!(
+                        app.queue.iter().map(|q| q.track_id).collect::<Vec<_>>(),
+                        [42, 73, 73, 42, 73]
+                    );
+                    writer
+                        .execute_sync(WritePriority::Interactive, |tx| {
+                            tx.execute_batch("UPDATE playlists SET revision=revision+1")
+                        })
+                        .unwrap();
+                    keys(&mut app, "~delete\n");
+                    assert!(app.status_notice.as_deref().unwrap().contains("Reloaded"));
+                    keys(&mut app, "~!");
+                    assert_eq!(app.collections.lists.len(), 1);
+                    keys(&mut app, "~delete\n");
+                    assert!(app.collections.lists.is_empty());
+                    route(&mut app, Route::Favorites);
+                    keys(&mut app, "f");
+                    assert!(app.collections.favorites.is_empty());
+                }
+            });
+            writer.shutdown();
+        }
+    }
+
+    #[test]
     fn queue_worker_restores_duplicate_entries_paused_after_reopen() {
         use crate::app::{
             events::{AppState, Effect, TransportStatus},

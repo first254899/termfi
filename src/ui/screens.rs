@@ -160,7 +160,10 @@ fn render_content(state: &AppState, frame: &mut Frame, area: Rect) {
         RouteContext::AlbumTracks { album, artist } => format!("{album} · {artist}"),
         RouteContext::GenreTracks { genre } => format!("Genre · {genre}"),
         RouteContext::FolderPath { path, .. } => format!("Folders · {path}"),
-        RouteContext::PlaylistEntries { playlist } => format!("Playlist · {playlist}"),
+        RouteContext::PlaylistEntries { playlist, .. } => format!(
+            "Playlist · {}",
+            super::layout::sanitize_terminal_text(playlist)
+        ),
     };
     let title = if focused {
         format!("{base_title}*")
@@ -321,6 +324,45 @@ fn build_route_rows(
 ) -> (Option<String>, Vec<String>, Option<String>) {
     let wide_cols = max_w >= 46;
     let current = state.current_frame();
+    if state.live_browse {
+        use super::layout::sanitize_terminal_text as clean;
+        match current.route {
+            Route::Playlists => {
+                return (
+                    Some("Collections · Entries".into()),
+                    state
+                        .collections
+                        .lists
+                        .iter()
+                        .map(|p| format!("{} · {}", clean(&p.name), p.entries.len()))
+                        .collect(),
+                    Some("n: new  e: rename  Del: delete  E: enqueue".into()),
+                );
+            }
+            Route::Favorites => {
+                return (
+                    Some("Saved tracks · Added".into()),
+                    state
+                        .collections
+                        .favorites
+                        .iter()
+                        .map(|f| clean(&f.title))
+                        .collect(),
+                    Some("f: remove  a: add to playlist  e: enqueue".into()),
+                );
+            }
+            _ if matches!(current.context, RouteContext::PlaylistEntries { .. }) => {
+                return (
+                    Some("Playlist order".into()),
+                    state.open_playlist().map_or_else(Vec::new, |p| {
+                        p.entries.iter().map(|e| clean(&e.title)).collect()
+                    }),
+                    Some("J/K: move  Del: remove  e: enqueue  f: favorite".into()),
+                );
+            }
+            _ => {}
+        }
+    }
 
     if let Some(view) = state.catalog_view() {
         let rows = state.catalog_pages.as_ref().map_or_else(Vec::new, |pages| {
@@ -343,7 +385,7 @@ fn build_route_rows(
                 "Disc/track order"
             }
             crate::db::browse::View::Tracks(..) => {
-                "Enter: play   e: enqueue   [s] Sort   PgUp/PgDn: browse"
+                "Enter: play  e: enqueue  a: playlist  f: favorite  [s] Sort"
             }
             _ => "Enter: open   PgUp/PgDn: browse",
         };

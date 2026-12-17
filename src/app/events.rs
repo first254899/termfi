@@ -1,3 +1,4 @@
+use super::collections::{Change, Collections, Key};
 use super::queue::{Edit, Queue};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -126,7 +127,7 @@ pub enum RouteContext {
     AlbumTracks { album: String, artist: String },
     GenreTracks { genre: String },
     FolderPath { path: String, offline: bool },
-    PlaylistEntries { playlist: String },
+    PlaylistEntries { playlist: String, id: Option<i64> },
 }
 
 impl RouteContext {
@@ -190,6 +191,9 @@ impl RouteFrame {
 /// Active modal kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalKind {
+    AddTrack(i64),
+    RenameList(Key),
+    DeleteList(Key),
     AddRoot,
     Rebuild,
     Detach { root_id: i64 },
@@ -716,6 +720,7 @@ pub struct AppState {
     pub folders: Vec<MockFolderEntry>,
     pub queue: Vec<MockQueueItem>,
     pub(crate) queue_state: Queue,
+    pub(crate) collections: Collections,
     pub playlists: Vec<MockPlaylist>,
     pub favorites: Vec<MockFavorite>,
     pub recent: Vec<MockRecent>,
@@ -919,6 +924,7 @@ impl AppState {
                 },
             ],
             queue_state: Queue::default(),
+            collections: Collections::default(),
             queue: vec![
                 MockQueueItem {
                     track_id: 1,
@@ -1074,6 +1080,30 @@ impl AppState {
         let q = self.help_filter.trim().to_lowercase();
         let mut bindings = live_key_bindings(context_route, context_ctx);
         if self.live_browse {
+            if context_route == Route::Playlists {
+                bindings.push(KeyBinding {
+                    keys: "E",
+                    description: "Enqueue playlist",
+                    scope: "Playlists",
+                });
+            }
+            if matches!(context_ctx, RouteContext::PlaylistEntries { .. }) {
+                bindings.push(KeyBinding {
+                    keys: "J / K / Del",
+                    description: "Move down / up / remove",
+                    scope: "Playlist",
+                });
+            }
+            if matches!(
+                context_route,
+                Route::Tracks | Route::Folders | Route::Search | Route::Queue | Route::Favorites
+            ) {
+                bindings.push(KeyBinding {
+                    keys: "a / f",
+                    description: "Add to playlist / toggle favorite",
+                    scope: "Tracks",
+                });
+            }
             if context_route == Route::Queue {
                 bindings.push(KeyBinding {
                     keys: "r",
@@ -1083,7 +1113,7 @@ impl AppState {
             }
             if matches!(
                 context_route,
-                Route::Tracks | Route::Folders | Route::Search | Route::Queue
+                Route::Tracks | Route::Folders | Route::Search | Route::Queue | Route::Favorites
             ) {
                 bindings.push(KeyBinding {
                     keys: "e",
@@ -1128,7 +1158,7 @@ impl AppState {
                 });
                 return rows.into_iter().map(|t| t.id).collect();
             }
-            RouteContext::PlaylistEntries { playlist } => {
+            RouteContext::PlaylistEntries { playlist, .. } => {
                 let Some(pl) = self.playlists.iter().find(|p| p.name == *playlist) else {
                     return Vec::new();
                 };
@@ -1336,6 +1366,20 @@ impl AppState {
     }
 
     pub fn active_list_len(&self) -> usize {
+        if self.live_browse {
+            match self.current_route() {
+                Route::Playlists => return self.collections.lists.len(),
+                Route::Favorites => return self.collections.favorites.len(),
+                _ if matches!(
+                    self.current_frame().context,
+                    RouteContext::PlaylistEntries { .. }
+                ) =>
+                {
+                    return self.open_playlist().map_or(0, |p| p.entries.len());
+                }
+                _ => {}
+            }
+        }
         if self.catalog_view().is_some() {
             return self
                 .catalog_pages
@@ -1712,17 +1756,11 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.request_queue(Edit::Repeat(state.queue_state.repeat.next()));
         }
         Action::Enqueue if state.live_browse && state.focus == FocusPane::Content => {
-            let sel = state.current_frame().selected;
-            let id = if state.current_route() == Route::Queue {
-                state.queue.get(sel).map(|q| q.track_id)
-            } else {
-                state
-                    .catalog_pages
-                    .as_ref()
-                    .and_then(|p| p.current.rows.get(sel))
-                    .and_then(|row| row.track_id())
-            };
-            if let Some(track) = id {
+            if state.current_route() == Route::Playlists
+                && let Some(pl) = state.collections.lists.get(state.current_frame().selected)
+            {
+                state.request_queue(Edit::Collection(Change::Enqueue(pl.key)));
+            } else if let Some(track) = state.live_track() {
                 state.request_queue(Edit::Append(track));
             }
         }
@@ -1795,6 +1833,19 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             }
             effects.push(Effect::SeekDeltaSec(-5));
             state.dirty = true;
+        }
+        Action::OpenContextMenu if state.live_browse && state.live_track().is_some() => {
+            if let Some(track) = state.live_track() {
+                state.modal = Some(ModalState {
+                    kind: ModalKind::AddTrack(track),
+                    title: "Add to playlist".into(),
+                    prompt: "Existing playlist name:".into(),
+                    input: String::new(),
+                    prior_focus: state.focus,
+                    default_cancel: false,
+                });
+                state.dirty = true;
+            }
         }
         Action::OpenContextMenu => {
             let prior_focus = state.focus;
@@ -1915,6 +1966,57 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::MoveQueueUp | Action::MoveQueueDown | Action::DeleteItem
+            if state.live_browse && state.open_playlist().is_some() =>
+        {
+            let i = state.current_frame().selected;
+            if let Some(pl) = state.open_playlist()
+                && let Some(row) = pl.entries.get(i)
+            {
+                let change = match action {
+                    Action::DeleteItem => Change::Remove(pl.key, row.id),
+                    Action::MoveQueueDown if i + 1 < pl.entries.len() => {
+                        Change::Move(pl.key, row.id, i + 1)
+                    }
+                    Action::MoveQueueUp if i > 0 => Change::Move(pl.key, row.id, i - 1),
+                    _ => return,
+                };
+                state.request_queue(Edit::Collection(change));
+            }
+        }
+        Action::RenamePlaylist | Action::DeleteItem
+            if state.live_browse && state.current_route() == Route::Playlists =>
+        {
+            if let Some(pl) = state.collections.lists.get(state.current_frame().selected) {
+                let delete = action == Action::DeleteItem;
+                state.modal = Some(ModalState {
+                    kind: if delete {
+                        ModalKind::DeleteList(pl.key)
+                    } else {
+                        ModalKind::RenameList(pl.key)
+                    },
+                    title: if delete {
+                        "Delete playlist"
+                    } else {
+                        "Rename playlist"
+                    }
+                    .into(),
+                    prompt: if delete {
+                        format!("Type delete to remove '{}'", pl.name)
+                    } else {
+                        "New name:".into()
+                    },
+                    input: if delete {
+                        String::new()
+                    } else {
+                        pl.name.clone()
+                    },
+                    prior_focus: state.focus,
+                    default_cancel: delete,
+                });
+                state.dirty = true;
+            }
+        }
+        Action::MoveQueueUp | Action::MoveQueueDown | Action::DeleteItem
             if state.live_browse && state.current_route() == Route::Queue =>
         {
             let sel = state.current_frame().selected;
@@ -1997,6 +2099,12 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                     default_cancel: false,
                 });
                 state.dirty = true;
+            }
+        }
+        Action::ToggleFavorite if state.live_browse => {
+            if let Some(track) = state.live_track() {
+                let add = !state.collections.favorites.iter().any(|f| f.track == track);
+                state.request_queue(Edit::Collection(Change::Favorite(track, add)));
             }
         }
         Action::ToggleFavorite => {
@@ -2094,6 +2202,28 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
                     ModalKind::AddRoot if !trimmed.is_empty() => {
                         state.scan_active = true;
                         effects.push(Effect::StartScan(Some(modal.input)));
+                    }
+                    ModalKind::NewPlaylist if state.live_browse => {
+                        state.request_queue(Edit::Collection(Change::Create(trimmed)))
+                    }
+                    ModalKind::RenameList(k) => {
+                        state.request_queue(Edit::Collection(Change::Rename(k, trimmed)))
+                    }
+                    ModalKind::DeleteList(k) if trimmed == "delete" => {
+                        state.request_queue(Edit::Collection(Change::Delete(k)))
+                    }
+                    ModalKind::AddTrack(track) => {
+                        if let Some(pl) = state
+                            .collections
+                            .lists
+                            .iter()
+                            .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
+                        {
+                            state.request_queue(Edit::Collection(Change::Add(pl.key, track)));
+                        } else {
+                            state.status_notice =
+                                Some("Playlist not found. Create it in Playlists with n.".into());
+                        }
                     }
                     ModalKind::NewPlaylist if !trimmed.is_empty() => {
                         state.playlists.push(MockPlaylist {
@@ -2294,6 +2424,26 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         return;
     }
     let frame = state.current_frame().clone();
+    if state.live_browse && frame.route == Route::Playlists {
+        if let Some(pl) = state.collections.lists.get(frame.selected) {
+            let mut next = RouteFrame::top_level(Route::Tracks);
+            next.context = RouteContext::PlaylistEntries {
+                id: Some(pl.key.0),
+                playlist: pl.name.clone(),
+            };
+            state.push_route(next, effects);
+        }
+        return;
+    }
+    if state.live_browse
+        && (frame.route == Route::Favorites
+            || matches!(frame.context, RouteContext::PlaylistEntries { .. }))
+    {
+        if let Some(track) = state.live_track() {
+            state.request_queue(Edit::Start(track));
+        }
+        return;
+    }
     if state.live_browse && frame.route == Route::Queue {
         if let Some(item) = state.queue.get(frame.selected) {
             state.request_queue(Edit::Select(Some(item.id)));
@@ -2380,7 +2530,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         (Route::Playlists, _) => {
             if let Some(pl) = state.playlists.get(frame.selected).cloned() {
                 let mut next = RouteFrame::top_level(Route::Tracks);
-                next.context = RouteContext::PlaylistEntries { playlist: pl.name };
+                next.context = RouteContext::PlaylistEntries {
+                    playlist: pl.name,
+                    id: None,
+                };
                 state.push_route(next, effects);
             }
         }

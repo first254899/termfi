@@ -29,8 +29,10 @@ impl Repeat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use super::collections::{Change, Collections};
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
+    Collection(Change),
     Restore,
     Append(i64),
     Start(i64),
@@ -51,6 +53,8 @@ pub(crate) struct Queue {
 }
 
 struct Snapshot {
+    collections: Option<Collections>,
+    notice: Option<&'static str>,
     rows: Vec<MockQueueItem>,
     current: Option<i64>,
     revision: i64,
@@ -73,7 +77,20 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
     let conflict = edit != Edit::Restore && revision != expected;
     let mut next = current;
     let mut revision = revision;
-    if !conflict && edit != Edit::Restore {
+    let mut notice = None;
+    let before = tx.total_changes();
+    if !conflict && let Edit::Collection(change) = &edit {
+        notice = Some(change.apply(tx)?);
+    }
+    let collections = matches!(edit, Edit::Restore | Edit::Collection(_))
+        .then(|| Collections::load(tx))
+        .transpose()?;
+    if !conflict
+        && edit != Edit::Restore
+        && (!matches!(edit, Edit::Collection(_))
+            || (matches!(edit, Edit::Collection(Change::Enqueue(_)))
+                && tx.total_changes() > before))
+    {
         let end = || {
             tx.query_row(
                 "SELECT coalesce(max(pos),-1)+1 FROM queue_entries",
@@ -82,6 +99,7 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             )
         };
         match edit {
+            Edit::Collection(_) => {}
             Edit::Start(track) | Edit::Append(track) => {
                 let existing = if matches!(edit, Edit::Start(_)) {
                     tx.query_row(
@@ -166,6 +184,8 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(Snapshot {
+        collections,
+        notice,
         rows,
         current: next,
         revision,
@@ -212,19 +232,23 @@ impl Client {
     }
 
     pub fn poll(&mut self, state: &mut AppState, effects: &mut Vec<Effect>) {
-        let Some(edit) = state.queue_state.pending else {
+        let Some(edit) = state.queue_state.pending.as_ref() else {
             return;
         };
         if !self.sent {
             self.sent = self
                 .requests
-                .try_send((state.queue_state.revision, edit))
+                .try_send((state.queue_state.revision, edit.clone()))
                 .is_ok();
         }
         match self.replies.try_recv() {
             Err(mpsc::TryRecvError::Empty) if self.sent => return,
-            Ok(result) => state.finish_queue(edit, result, effects),
-            _ => state.finish_queue(edit, Err("Queue worker unavailable".into()), effects),
+            Ok(result) => state.finish_queue(edit.clone(), result, effects),
+            _ => state.finish_queue(
+                edit.clone(),
+                Err("Queue worker unavailable".into()),
+                effects,
+            ),
         }
         self.sent = false;
     }
@@ -324,6 +348,25 @@ impl AppState {
                     }
                     .into(),
                 );
+                if let Some(collections) = snapshot.collections {
+                    self.collections = collections;
+                    if let Some(msg) = snapshot.notice {
+                        self.status_notice = Some(msg.into());
+                    }
+                    if matches!(self.current_route(), Route::Playlists | Route::Favorites)
+                        || self.open_playlist().is_some()
+                    {
+                        if let Edit::Collection(Change::Move(key, id, _)) = &edit
+                            && let Some(pl) = self.open_playlist()
+                            && pl.key.0 == key.0
+                            && let Some(pos) = pl.entries.iter().position(|e| e.id == *id)
+                        {
+                            self.current_frame_mut().selected = pos;
+                        }
+                        self.sync_empty_view_state();
+                        self.clamp_scroll();
+                    }
+                }
                 if self.current_route() == Route::Queue {
                     let index = self
                         .queue
@@ -395,9 +438,9 @@ mod tests {
     }
 
     fn commit(db: &mut Connection, app: &mut AppState) -> Vec<Effect> {
-        let edit = app.queue_state.pending.unwrap();
+        let edit = app.queue_state.pending.take().unwrap();
         let tx = db.transaction().unwrap();
-        let result = apply(&tx, app.queue_state.revision, edit).unwrap();
+        let result = apply(&tx, app.queue_state.revision, edit.clone()).unwrap();
         tx.commit().unwrap();
         let mut effects = vec![];
         app.finish_queue(edit, Ok(result), &mut effects);
@@ -483,9 +526,9 @@ mod tests {
         }
         db.execute_batch("CREATE TEMP TRIGGER fail_swap BEFORE UPDATE OF pos ON queue_entries WHEN NEW.pos=0 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
         input(&mut app, Action::MoveQueueDown);
-        let edit = app.queue_state.pending.unwrap();
+        let edit = app.queue_state.pending.take().unwrap();
         let tx = db.transaction().unwrap();
-        assert!(apply(&tx, 2, edit).is_err());
+        assert!(apply(&tx, 2, edit.clone()).is_err());
         tx.rollback().unwrap();
         let mut effects = vec![];
         app.finish_queue(edit, Err("injected".into()), &mut effects);

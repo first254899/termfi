@@ -162,14 +162,23 @@ fn translate_key(
         KeyCode::Char('c') if !is_repeat => Some(Action::CancelScan),
         KeyCode::F(2) if !is_repeat => Some(Action::CycleSearchMode),
         KeyCode::F(3) if !is_repeat && route == Route::Search => Some(Action::ToggleDeepSearch),
-        KeyCode::Char('K') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueUp),
-        KeyCode::Char('J') if !is_repeat && route == Route::Queue => Some(Action::MoveQueueDown),
+        KeyCode::Char('K') if !is_repeat && matches!(route, Route::Queue | Route::Tracks) => {
+            Some(Action::MoveQueueUp)
+        }
+        KeyCode::Char('J') if !is_repeat && matches!(route, Route::Queue | Route::Tracks) => {
+            Some(Action::MoveQueueDown)
+        }
+        KeyCode::Char('E') if !is_repeat && route == Route::Playlists => Some(Action::Enqueue),
         KeyCode::Delete if !is_repeat => Some(Action::DeleteItem),
         KeyCode::Char('e')
             if !is_repeat
                 && matches!(
                     route,
-                    Route::Queue | Route::Folders | Route::Tracks | Route::Search
+                    Route::Queue
+                        | Route::Folders
+                        | Route::Tracks
+                        | Route::Search
+                        | Route::Favorites
                 ) =>
         {
             Some(Action::Enqueue)
