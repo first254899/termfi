@@ -22,7 +22,7 @@ use db::writer::CatalogWriter;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupCommand {
     Outputs,
-    Play(PathBuf, DataDirMode, Option<String>, u8),
+    Play(PathBuf, DataDirMode, Option<String>, Option<u8>),
     Run(DataDirMode),
     Relink(DataDirMode),
     Decode {
@@ -189,12 +189,7 @@ where
             && track_id.is_none()
         {
             if !list && let Some(path) = play {
-                return Ok(StartupCommand::Play(
-                    path,
-                    mode,
-                    output,
-                    volume.unwrap_or(50),
-                ));
+                return Ok(StartupCommand::Play(path, mode, output, volume));
             }
             if list && play.is_none() && output.is_none() && volume.is_none() {
                 return Ok(StartupCommand::Outputs);

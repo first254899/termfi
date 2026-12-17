@@ -363,7 +363,7 @@ pub enum Effect {
     TogglePlayback,
     LoadTrack(i64),
     Advance(Option<i64>),
-    LoadPaused(i64),
+    LoadPaused(i64, u64),
     Stop,
     NextTrack,
     PrevTrack,
@@ -708,6 +708,8 @@ pub struct AppState {
     pub help_filter: String,
     pub help_editing: bool,
     pub eq_preset: String,
+    pub(crate) themes: std::collections::BTreeMap<String, super::preferences::Palette>,
+    pub eq_presets: std::collections::BTreeMap<String, Vec<MockEqBand>>,
     pub scan_active: bool,
     pub status_notice: Option<String>,
     pub next_request_id: u64,
@@ -850,6 +852,8 @@ impl AppState {
             help_filter: String::new(),
             help_editing: false,
             eq_preset: "Flat".to_string(),
+            themes: Default::default(),
+            eq_presets: Default::default(),
             scan_active: false,
             status_notice: None,
             next_request_id: 1,
@@ -2146,6 +2150,20 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.dirty = true;
             }
         }
+        Action::CyclePresets if state.live_browse && state.current_route() == Route::Equalizer => {
+            if let Some((name, bands)) = state
+                .eq_presets
+                .iter()
+                .skip_while(|(name, _)| **name != state.eq_preset)
+                .nth(1)
+                .or_else(|| state.eq_presets.first_key_value())
+            {
+                state.eq_preset.clone_from(name);
+                state.eq_bands.clone_from(bands);
+                effects.push(Effect::SaveConfig);
+                state.dirty = true;
+            }
+        }
         Action::CyclePresets if state.current_route() == Route::Equalizer => {
             state.eq_preset = match state.eq_preset.as_str() {
                 "Flat" => "Warm".to_string(),
@@ -2263,6 +2281,12 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
                             && let Some(band) = state.eq_bands.get_mut(band_index)
                         {
                             band.gain_db = db.clamp(-12, 12);
+                            if state.live_browse {
+                                state.eq_preset = "Custom".into();
+                                state
+                                    .eq_presets
+                                    .insert(state.eq_preset.clone(), state.eq_bands.clone());
+                            }
                             effects.push(Effect::SaveConfig);
                         }
                     }
@@ -2620,6 +2644,20 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
                 });
                 state.dirty = true;
             }
+        }
+        (Route::Settings, _) if frame.selected == 0 && state.live_browse => {
+            let theme = &mut state.settings[0].value;
+            if let Some(next) = state
+                .themes
+                .keys()
+                .skip_while(|k| *k != theme)
+                .nth(1)
+                .or_else(|| state.themes.keys().next())
+            {
+                theme.clone_from(next);
+            }
+            effects.push(Effect::SaveConfig);
+            state.dirty = true;
         }
         (Route::Settings, _) if frame.selected == 1 => {
             state.mouse_enabled = !state.mouse_enabled;

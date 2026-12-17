@@ -485,6 +485,127 @@ fn silent_wav(seconds: u32) -> Vec<u8> {
 }
 
 #[test]
+fn session_recovers_malformed_preferences_without_overwriting_them() {
+    use crate::app::{events::AppState, playback::Client};
+    let f = Fixture::new();
+    let config = f.temp.0.join("config.toml");
+    let db = f.temp.0.join("library.sqlite3");
+    fs::write(&config, "[broken").unwrap();
+    fs::write(
+        f.temp.0.join("config.toml.bak"),
+        "version=1\nvolume=25\n[output]\nstrict=true",
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        let client = Client::start(scope, &db, &mut app, &f.writer);
+        assert_eq!(app.volume, 25);
+        assert!(app.status_notice.as_ref().unwrap().contains("disabled"));
+        app.volume = 40;
+        client.poll(&mut app, &mut vec![Effect::SetVolume(40)]);
+    });
+    assert_eq!(fs::read_to_string(config).unwrap(), "[broken");
+}
+
+#[test]
+#[ignore = "silent session restore on TERMFI_TEST_OUTPUT"]
+fn native_session_restore() {
+    use crate::app::{
+        events::{AppState, TransportStatus},
+        playback, queue,
+    };
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let f = Fixture::new();
+    fs::write(f.root.path.join("session.wav"), silent_wav(45)).unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().0);
+    let track = f.count("SELECT id FROM tracks");
+    let db = f.temp.0.join("library.sqlite3");
+    let cursor = || f.count("SELECT position_ms FROM session");
+    for restore in [false, true] {
+        let saved = cursor();
+        std::thread::scope(|scope| {
+            let mut app = AppState::new_mock(String::new(), false);
+            app.live_browse = true;
+            let audio = playback::Client::start(scope, &db, &mut app, &f.writer);
+            let mut client = queue::Client::start(scope, &f.writer, &mut app);
+            let mut wait = |state: &mut AppState,
+                            mut effects: Vec<Effect>,
+                            status: TransportStatus,
+                            seconds: u32| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    client.poll(state, &mut effects);
+                    audio.poll(state, &mut effects);
+                    effects.clear();
+                    if state.queue_state.pending.is_none()
+                        && state.transport == status
+                        && state.position_sec >= seconds
+                        && state.device_id == id
+                        && (seconds != 5 || cursor() >= 4900)
+                    {
+                        println!(
+                            "{status:?} at {} s, saved {} ms, {} {}",
+                            state.position_sec,
+                            cursor(),
+                            state.active_device,
+                            state.signal
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{:?} {:?} {}",
+                        state.status_notice,
+                        state.transport,
+                        cursor()
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            use TransportStatus::*;
+            if !restore {
+                app.volume = 35;
+                app.settings[0].value = "amber".into();
+                wait(
+                    &mut app,
+                    vec![
+                        Effect::SetVolume(35),
+                        Effect::SelectDevice { name: id.clone() },
+                    ],
+                    Idle,
+                    0,
+                );
+                app.request_queue(queue::Edit::Start(track));
+                wait(&mut app, vec![], Playing, 5);
+                wait(&mut app, vec![Effect::TogglePlayback], Paused, 5);
+                wait(&mut app, vec![Effect::SeekDeltaSec(5)], Paused, 10);
+            } else {
+                assert_eq!(app.volume, 35);
+                assert_eq!(app.settings[0].value, "amber");
+                wait(&mut app, vec![], Paused, 10);
+                assert_eq!(app.position_sec as i64, saved / 1000);
+                assert_eq!(
+                    app.playing_id,
+                    Some(f.count("SELECT entry_id FROM session"))
+                );
+                assert_eq!(f.count("SELECT count(*) FROM history"), 1);
+                wait(
+                    &mut app,
+                    vec![Effect::TogglePlayback],
+                    Playing,
+                    (saved / 1000 + 1) as u32,
+                );
+            }
+        });
+        if restore {
+            assert!(cursor() > saved);
+        } else {
+            assert!(cursor() >= 10000);
+        }
+    }
+}
+
+#[test]
 #[ignore = "silent queue test on TERMFI_TEST_OUTPUT"]
 fn native_queue_transport() {
     use crate::app::{

@@ -1,5 +1,30 @@
 # Verification and release evidence
 
+## TF-07.2 session restore, 2026-12-18
+
+The locked Windows x64 MSVC build used rustc 1.100.1, commit 20ddd0171,
+and SDK 10.0.26100.0. Serde 1.0.229 uses default and derive. TOML 1.2.3
+uses its default display, parse, serde and std features.
+
+All 166 automated Rust tests passed. The process exit test kept queue entry
+2 at 4,312 ms and revision 9 after an interrupted transaction. Other tests
+covered stale writes, duration clamping, simulated SQLite disk exhaustion,
+a locked preference file, portable restart, malformed settings and a newer
+configuration version. Attached console restoration passed separately.
+Two interactive launches of the release executable in a temporary portable
+folder verified that raising volume from 50 to 60 persisted in TOML and
+appeared on the second launch.
+
+Run the ignored `native_session_restore` test with `TERMFI_TEST_OUTPUT` set
+to an ID from `--list-outputs`. The test scans a silent 44.1 kHz mono S16 WAV
+and plays it through the selected device. On Realtek speakers with driver
+6.0.9553.1, shared 48 kHz stereo F32 and a 480-frame period, SQLite saved
+5,008 ms during playback. After pause and a five-second seek, new playback
+and queue workers restored the same entry paused at 10,018 ms. The test
+verified volume 35, the amber theme, the pinned device and resume past
+11 seconds. The silent queue and transport tests passed without a USB
+disconnect. The audible speaker test was skipped.
+
 ## TF-07.1 seeded shuffle, 2026-12-18
 
 With seed zero and queue IDs 1 through 8, random mode drew 3, 6, 1, 4, 5, 7,

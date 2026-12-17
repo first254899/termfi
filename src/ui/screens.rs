@@ -34,6 +34,29 @@ pub fn render_app(state: &AppState, frame: &mut Frame) {
     if let (Some(modal), Some(modal_rect)) = (state.modal.as_ref(), regions.modal) {
         render_modal(modal, frame, modal_rect);
     }
+    if let Some(palette) = state.themes.get(&state.settings[0].value)
+        && !palette.is_empty()
+    {
+        use crate::app::preferences::Swatch;
+        let color = |name: &str, fallback: Color| match palette.get(name) {
+            Some(Swatch::Rgb([r, g, b])) => Color::Rgb(*r, *g, *b),
+            Some(Swatch::Default(_)) => Color::Reset,
+            None => fallback,
+        };
+        for cell in &mut frame.buffer_mut().content {
+            cell.fg = color(
+                match cell.fg {
+                    Color::Cyan => "accent",
+                    Color::Yellow => "selected",
+                    Color::DarkGray => "subdued",
+                    Color::Red => "error",
+                    _ => "text",
+                },
+                cell.fg,
+            );
+            cell.bg = color("background", cell.bg);
+        }
+    }
 }
 
 fn format_mmss(total_sec: u32) -> String {
@@ -775,7 +798,13 @@ fn build_route_rows(
             let rows = state
                 .settings
                 .iter()
-                .map(|s| format!("{:<20} {}", s.key, s.value))
+                .map(|s| {
+                    format!(
+                        "{:<20} {}",
+                        s.key,
+                        super::layout::sanitize_terminal_text(&s.value)
+                    )
+                })
                 .collect();
             (Some(hdr), rows, Some("Enter: toggle setting".to_string()))
         }

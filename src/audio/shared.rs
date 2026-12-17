@@ -4,7 +4,7 @@ use super::{
     dsp::Dsp,
 };
 use crate::{
-    app::config::{DataDirMode, DataDirOwner, atomic_write_file},
+    app::config::{DataDirMode, DataDirOwner},
     devices,
 };
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -85,7 +85,7 @@ pub(crate) fn play(
     path: PathBuf,
     mode: DataDirMode,
     output: Option<String>,
-    volume: u8,
+    volume: Option<u8>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("termfi-shared".into())
@@ -98,13 +98,15 @@ fn play_file(
     path: PathBuf,
     mode: DataDirMode,
     output: Option<String>,
-    volume: u8,
+    volume: Option<u8>,
 ) -> io::Result<()> {
     let owner = DataDirOwner::acquire(mode).map_err(io::Error::other)?;
-    let pin = owner.paths().root.join("shared-output.txt");
+    let mut config = crate::app::preferences::File::open(owner.paths().config_path.clone())?;
+    config.prefs.output.shared()?;
+    let volume = volume.unwrap_or(config.prefs.volume);
     let id = match &output {
         Some(id) => id.clone(),
-        None => saved_device(&pin)?,
+        None => config.prefs.output.device().to_owned(),
     };
     let device = devices::select(&id)?;
     let mut decoder = Decoder::open(&path, None)?;
@@ -116,7 +118,8 @@ fn play_file(
     let endpoint = Endpoint::open(device, decoder.track_id, 0, None)?;
     let mut dsp = Dsp::new(&format, endpoint.rate, endpoint.channels, volume)?;
     if output.is_some() {
-        endpoint.save(&pin, &id)?;
+        config.prefs.output.pin(id, endpoint.name.clone());
+        config.save()?;
     }
     println!(
         "Shared | {} Hz {} ch {:?} -> {} | volume {volume}%",
@@ -170,7 +173,7 @@ pub(crate) struct Endpoint {
     pub(super) rate: u32,
     pub(super) channels: usize,
     pub(crate) description: String,
-    name: String,
+    pub(crate) name: String,
 }
 
 impl Endpoint {
@@ -223,10 +226,6 @@ impl Endpoint {
             description,
             name,
         })
-    }
-    pub(crate) fn save(&self, pin: &std::path::Path, id: &str) -> io::Result<()> {
-        atomic_write_file(pin, format!("{id}\n{}\n", self.name).as_bytes())
-            .map_err(io::Error::other)
     }
 }
 

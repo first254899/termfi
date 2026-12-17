@@ -48,7 +48,7 @@ pub(crate) enum Edit {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Queue {
-    revision: i64,
+    pub(super) revision: i64,
     pub repeat: Repeat,
     pub shuffle: Mode,
     pub pending: Option<Edit>,
@@ -58,6 +58,7 @@ pub(crate) struct Queue {
 }
 
 struct Snapshot {
+    position_ms: u64,
     collections: Option<Collections>,
     notice: Option<&'static str>,
     rows: Vec<MockQueueItem>,
@@ -204,7 +205,12 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let position_ms=tx.query_row(
+        "SELECT max(0,min(s.position_ms,CASE WHEN t.duration_ms>0 THEN t.duration_ms-1 ELSE s.position_ms END))
+         FROM session s LEFT JOIN queue_entries q ON q.id=s.entry_id LEFT JOIN tracks t ON t.id=q.track_id WHERE s.id=1",
+        [],|r|r.get::<_,i64>(0))? as u64;
     Ok(Snapshot {
+        position_ms,
         collections,
         notice,
         rows,
@@ -449,7 +455,9 @@ impl AppState {
                             });
                         } else {
                             self.transport = TransportStatus::Paused;
-                            effects.push(Effect::LoadPaused(item.track_id));
+                            self.position_sec =
+                                (snapshot.position_ms / 1000).min(u32::MAX as u64) as u32;
+                            effects.push(Effect::LoadPaused(item.track_id, snapshot.position_ms));
                         }
                     } else if manual {
                         self.clear_playback();
@@ -512,6 +520,23 @@ mod tests {
     }
 
     #[test]
+    fn session_restore_clamps_to_track_and_stays_paused() {
+        let (mut db, mut app) = setup();
+        db.execute_batch(
+            "UPDATE tracks SET duration_ms=9012;
+            INSERT INTO queue_entries VALUES(1,42,0),(2,42,1);
+            UPDATE session SET entry_id=2,position_ms=23000,revision=14;",
+        )
+        .unwrap();
+        app.request_queue(Edit::Restore);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadPaused(42, 9011)]);
+        assert_eq!(app.transport, TransportStatus::Paused);
+        assert_eq!(app.queue_state.revision, 14);
+        assert_eq!(app.playing_id, Some(2));
+        assert_eq!(app.position_sec, 9);
+    }
+
+    #[test]
     fn shuffle_repeat_one_holds_until_manual_next() {
         let (mut db, mut app) = setup();
         db.execute_batch(
@@ -557,7 +582,7 @@ mod tests {
         assert_eq!(app.position_sec, 17);
         assert_eq!(app.playing_id, Some(first));
         input(&mut app, Action::DeleteItem);
-        assert_eq!(commit(&mut db, &mut app), [Effect::LoadPaused(73)]);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadPaused(73, 0)]);
         assert_eq!(app.transport, TransportStatus::Paused);
         assert_eq!(app.queue[0].id, copy);
         assert_eq!(app.playing_id, Some(app.queue[1].id));
