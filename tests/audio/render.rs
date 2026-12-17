@@ -1,10 +1,10 @@
-//! Test sink for mono i16 frames. All buffer ownership stays on the control side.
-pub fn fill(rx: &mut rtrb::Consumer<i16>, paused: bool, out: &mut [i16]) -> usize {
-    if paused {
-        out.fill(0);
-        return 0;
-    }
-    let (media, silence) = rx.pop_partial_slice(out);
-    silence.fill(0);
-    media.len()
+use super::{HEAP, delivery};
+
+pub(super) fn request<const N: usize>(sink: &mut delivery::Render, paused: bool) -> [u8; N] {
+    let mut out = [99; N];
+    HEAP.set(Some(0));
+    sink.present(std::time::Duration::from_millis(10), 48000);
+    sink.fill(&mut out, paused);
+    assert_eq!(HEAP.replace(None), Some(0));
+    out
 }

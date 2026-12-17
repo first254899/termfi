@@ -1,6 +1,8 @@
 mod app;
 mod audio;
 mod db;
+#[path = "windows/devices.rs"]
+mod devices;
 mod library;
 mod ui;
 
@@ -19,6 +21,8 @@ use db::writer::CatalogWriter;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupCommand {
+    Outputs,
+    Play(PathBuf, DataDirMode, Option<String>, u8),
     Run(DataDirMode),
     Relink(DataDirMode),
     Decode {
@@ -49,6 +53,7 @@ enum StartupError {
     Catalog(CatalogError),
     Terminal(io::Error),
     Decode(io::Error),
+    Output(io::Error),
 }
 
 impl fmt::Display for StartupError {
@@ -65,6 +70,7 @@ impl fmt::Display for StartupError {
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Terminal(err) => write!(f, "terminal shell error: {err}"),
             Self::Decode(err) => write!(f, "decode error: {err}"),
+            Self::Output(err) => write!(f, "shared output error: {err}"),
         }
     }
 }
@@ -79,6 +85,10 @@ where
     let mut confirm_replace = false;
     let mut relink = false;
     let mut decode_path = None;
+    let mut play = None;
+    let mut output = None;
+    let mut volume = None;
+    let mut list = false;
     let mut seek_frame = None;
     let mut track_id = None;
     let mut iter = args.into_iter();
@@ -87,6 +97,40 @@ where
         match arg.as_ref().to_str().unwrap_or("") {
             "--portable" => mode = DataDirMode::Portable,
             "--relink" => relink = true,
+            "--list-outputs" => list = true,
+            "--play-shared" => {
+                let path = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--play-shared"))?;
+                play = Some(PathBuf::from(path.as_ref()));
+            }
+            "--output" => {
+                let id = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--output"))?;
+                output = Some(
+                    id.as_ref()
+                        .to_str()
+                        .filter(|s| !s.is_empty() && !s.contains(char::is_control))
+                        .ok_or_else(|| StartupError::UnknownArgument("invalid output ID".into()))?
+                        .to_owned(),
+                );
+            }
+            "--volume" => {
+                let value = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--volume"))?;
+                volume = Some(
+                    value
+                        .as_ref()
+                        .to_str()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .filter(|v| *v <= 100)
+                        .ok_or_else(|| {
+                            StartupError::UnknownArgument("--volume needs 0 to 100".into())
+                        })?,
+                );
+            }
             "--decode-check" => {
                 let path = iter
                     .next()
@@ -136,6 +180,30 @@ where
         }
     }
 
+    if list || play.is_some() || volume.is_some() || output.is_some() {
+        if decode_path.is_none()
+            && restore_backup.is_none()
+            && !confirm_replace
+            && !relink
+            && seek_frame.is_none()
+            && track_id.is_none()
+        {
+            if !list && let Some(path) = play {
+                return Ok(StartupCommand::Play(
+                    path,
+                    mode,
+                    output,
+                    volume.unwrap_or(50),
+                ));
+            }
+            if list && play.is_none() && output.is_none() && volume.is_none() {
+                return Ok(StartupCommand::Outputs);
+            }
+        }
+        return Err(StartupError::UnknownArgument(
+            "incompatible shared playback options".into(),
+        ));
+    }
     if let Some(path) = decode_path {
         if mode != DataDirMode::Default || restore_backup.is_some() || confirm_replace || relink {
             return Err(StartupError::UnknownArgument(
@@ -210,6 +278,17 @@ where
             println!(
                 "       termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]"
             );
+            println!(
+                "       termfi --list-outputs | --play-shared <media> [--portable] [--output default|ID] [--volume 0..100]"
+            );
+            Ok(None)
+        }
+        StartupCommand::Outputs => {
+            devices::list().map_err(StartupError::Output)?;
+            Ok(None)
+        }
+        StartupCommand::Play(path, mode, output, volume) => {
+            audio::shared::play(path, mode, output, volume).map_err(StartupError::Output)?;
             Ok(None)
         }
         StartupCommand::Decode {

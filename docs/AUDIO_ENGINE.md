@@ -1,5 +1,19 @@
 # Transport and PCM delivery
 
+## TF-05.4 interactive transport
+
+Enter on a playable catalog row queues the current page by track ID. Queue edits last until another page is loaded or the process exits. The playback worker resolves the ID against a private catalog reader and verifies root and file identity before opening media. Missing entries advance toward the end of the queue without wrapping.
+
+The UI submits up to 16 commands without waiting. Stop and shutdown invalidate the active generation independently of capacity. The callback checks that generation before consuming PCM. The worker drops the previous stream before reopening and processes queued seek deltas before decoding. Compressed seeks check cancellation between packets. Presentation estimates reach the UI at most ten times per second during steady playback. The volume control applies to newly produced frames.
+
+Pause releases the endpoint and keeps the presented source frame. A paused seek validates the target without feeding samples. A failed seek keeps the previous cursor and pauses with an error. A lost endpoint retries after 1, 2, 4 and then 10 seconds while preserving pause intent. See [native recovery evidence](WASAPI_BACKEND.md#tf-054-recovery-check).
+
+## TF-05.2 delivery verification
+
+`--decode-check` now hashes media returned by a deterministic fake endpoint with a 10 ms period. Each stream owns one generation and one entry at the source rate with zero conversion delay. The fake device presents immediately. Control drains up to 256 pending spans and passes the absolute device frame to the clock. When the ledger fills, rendering supplies silence and preserves queued media. Invalidate the old stream before replacing it.
+
+Windows x64 MSVC, rustc 1.100.1 (20ddd0171), SDK 10.0.26100.0, rtrb 0.4.1 default/std promoted to runtime with unchanged lockfile. Format and strict Clippy passed. 114 binary, 6 audio contract and 17 CLI tests passed. The thread-local heap meter covers variable requests, wrap, prefill, unsigned silence, short EOF, stop and ledger saturation. Real endpoint latency and driver behavior remain unverified until TF-05.3.
+
 TF-05.1 decodes a selected stream on the file-owning worker. The producer reuses a byte buffer and copies at most 1,024 interleaved source frames per block. Each block carries its source-frame position, rate, channel layout, native sample storage and integer valid bits when known. On Windows x64 the PCM bytes are little-endian. A format change or decoder error stops the stream. Probe reads are bounded independently of normal decode reads.
 
 Use `termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]` for a read-only decode and PCM checksum through the executable. WAV PCM seeks to a preceding packet then discards to the requested source frame. Compressed formats reopen and decode from the beginning so the suffix retains decoder state. This seek is linear in source time. A failed seek leaves the active decoder and its pending samples intact. The diagnostic opens neither an audio endpoint nor a catalog.

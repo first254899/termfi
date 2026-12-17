@@ -81,6 +81,8 @@ fn folders_round_trip_across_section_boundary_and_keep_offline_tracks() {
     assert!(first.rows[0].drill.is_some());
     assert_eq!(first.rows[0].label, "[Dir] โฟลเดอร์ 001");
     assert_eq!(first.rows[79].label, "One (unavailable)");
+    assert_eq!(first.rows[0].track_id(), None);
+    assert_eq!(first.rows[79].track_id(), Some(1));
     let next = page(&db, &view, &Seek::After(first.rows[79].cursor.clone())).unwrap();
     assert_eq!(
         next.rows

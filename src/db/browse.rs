@@ -107,6 +107,19 @@ pub(crate) struct Row {
     pub drill: Option<View>,
 }
 
+impl Row {
+    pub fn track_id(&self) -> Option<i64> {
+        match (&self.cursor.view, self.cursor.key.last()) {
+            (View::Tracks(..) | View::Search(_) | View::Folder(..), Some(Value::Integer(id)))
+                if self.drill.is_none() =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Page {
     pub rows: Vec<Row>,
@@ -160,7 +173,7 @@ impl View {
             Self::Folder(id, parent) => (
                 "locations l JOIN tracks t ON t.id=l.track_id JOIN roots r ON r.id=l.root_id",
                 "t.title || CASE WHEN r.state='offline' OR l.state='missing' THEN ' (unavailable)' ELSE '' END",
-                &["l.rel"],
+                &["l.rel", "t.id"],
                 "l.root_id=?1 AND l.parent=?2 AND l.state<>'retired' AND r.state<>'detached'",
                 vec![(*id).into(), parent.clone().into()],
             ),

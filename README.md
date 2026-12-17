@@ -1,6 +1,8 @@
 # TermFi
 
-TermFi is an offline terminal music player in development for Windows 11 x64. In Library, press `a` to add an absolute local folder, `r` to rescan or `c` to cancel. TermFi indexes tags and stream properties in SQLite. Track browsing still uses mock data. Live search and audio playback are planned. See [current progress](docs/PROGRESS.md) and the [Windows coding harness](docs/HARNESS.md).
+TermFi is an offline terminal music player in development for Windows 11 x64. In Library, press `a` to add an absolute local folder, `r` to rescan or `c` to cancel. TermFi indexes tags and stream properties in SQLite. See [current progress](docs/PROGRESS.md) and the [Windows coding harness](docs/HARNESS.md).
+
+Open Tracks, a folder or search results and press Enter on a track. The displayed page becomes a temporary queue in display order. Space pauses or resumes, `x` stops, `n` skips ahead and `N` goes back or restarts the current track after three seconds. Adjust volume with `+` and `-`. In Playing, use Left and Right to seek five seconds. In Devices, select a named output or the Windows default with Enter. See [shared playback](docs/WASAPI_BACKEND.md) for formats and recovery.
 
 In Library, press `R` and type `rebuild` to reread all roots. Press `D` and type `detach` to stop tracking the selected root while keeping files and history. Re-add the same directory to reconnect it. File changes trigger background scans. Roots containing the catalog use periodic scans to avoid reacting to TermFi's own writes.
 

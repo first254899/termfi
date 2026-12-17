@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cpal = { version = "0.18.2", default-features = false }
+rubato = { version = "0.16.2", default-features = false }
 crc32fast = "1.5.6"
 lofty = { version = "0.26.0", default-features = false }
 symphonia-common = "0.6.1"
@@ -27,5 +29,4 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
 ] }
 
-[dev-dependencies]
 rtrb = "0.4.1"

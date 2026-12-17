@@ -1,5 +1,29 @@
 # Windows output contract
 
+## TF-05.4 recovery check
+
+On 2026-12-17 the pinned Speakers (AB13X USB Audio) endpoint used USB Audio Device driver 10.0.26100.10248. A generated silent 44.1 kHz mono S16 WAV in a temporary catalog opened at 48 kHz stereo F32 with a 480-frame period. Playback paused at 1 s. Three rapid seeks (+5, +5, −5 s) landed at 6 s. Unplugging entered DeviceLost at 6 s. Reconnecting the same device restored Paused at 6 s. Resume advanced to 7 s. The second disconnect window expired when the track ended, so unplug during active playback remains unverified. A separate uninterrupted rerun confirmed Stop returned to Idle at 0 s.
+
+To repeat, set `TERMFI_TEST_OUTPUT` to the WASAPI ID from `termfi --list-outputs`. Set `TERMFI_TEST_UNPLUG` to `paused`, `playing` or `both`, or leave it unset for uninterrupted transport. Run `cargo test --locked --bin termfi native_transport_recovery -- --ignored --nocapture` and follow the prompts. This measures reported timing and device transitions only.
+
+## TF-05.3 shared playback
+
+CPAL queues the start command asynchronously. The worker waits for the presentation counter to advance through prefill silence before saving a selection. A stream fault or five seconds without progress aborts startup and preserves the previous pin.
+
+The clock counts presented media in endpoint frames for draining. It converts the cumulative count to source frames using the source-to-endpoint rate ratio, rounds down once and adds the seek origin. The estimate excludes silence. Rounding the resampled length can shift the final estimate for short inputs.
+
+Run `termfi --list-outputs` to find WASAPI IDs. The star marks the current default. Play one file with `termfi --play-shared "song.flac" --volume 25`. Volume is a linear percentage from 0 to 100 and defaults to 50 for each invocation. Use `--output "wasapi:..."` to pin a device or `--output default` to follow the Windows default on subsequent opens. The ID and name hint are saved in the data directory's `shared-output.txt` after the stream starts. Use `--portable` for a separate local selection. An unavailable pin fails explicitly.
+
+The worker opens F32 at the device's default rate and channel count. It accepts mono or stereo with matching positions and duplicates mono for stereo. Unsupported layouts and failed F32 opens report errors. Rubato SincFixedIn buffers lookahead, so the producer pads the final block and limits output to the rounded rate ratio without discarding the first samples. The callback estimates presentation from CPAL timestamps. The CLI drains the final span before closing. Interactive controls and recovery are TF-05.4.
+
+### Verification on Windows x64 MSVC
+
+Rust 1.100.1 (20ddd0171), Cargo 1.100.1, Windows SDK 10.0.26100.0. CPAL 0.18.2 and Rubato 0.16.2 both disable default features. No ASIO or FFT resampler. RTRB 0.4.1 retains default/std.
+
+Set TERMFI_TEST_OUTPUT to the speaker ID printed above. Run `cargo test --locked --test data_dir_cli native_shared_speakers -- --ignored --nocapture` with the intended speakers also selected as the Windows default. The portable test generates a one-second 440 Hz mono S16 WAV at 44.1 kHz and plays it at 10% digital gain via explicit ID, saved selection and default. Speakers (Realtek(R) Audio), Realtek High Definition Audio(SST) driver 6.0.9553.1, opened at 48 kHz stereo F32 with a 480-frame period. Each run reported 48,000 output frames and zero underruns. The fixture remained byte-identical.
+
+Synthetic vectors compare pitch, frame count, gain and channel duplication at 44.1 ↔ 48 kHz and unity rate. The heap meter covers TermFi's presentation and fill helpers. No acoustic or loopback measurement, CPAL-internal heap guarantee, USB disconnect test or exclusive-mode claim.
+
 ## Shared MVP
 
 Use CPAL's WASAPI host, enumerate render endpoints, persist the device ID with backend namespace and a display-name hint. A Default selection follows the current default render endpoint; a named USB DAC stays pinned. Choose the default output config as baseline; try supported channel/rate/type combinations only if stream creation succeeds. Convert source to endpoint format on the producer. Start with mono duplication or exact stereo; for multichannel accept a known mask and matching layout, otherwise give an explicit unsupported-layout error. Shared mode status shows source -> stream format and Shared. The Windows mixer, APOs and endpoint volume are beyond the player's exactness claim. CPAL's device error callback only sets an atomic fault flag.

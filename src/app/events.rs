@@ -296,6 +296,7 @@ pub enum Action {
     Back,
     Cancel,
     TogglePlayPause,
+    Stop,
     NextTrack,
     PrevTrack,
     VolumeUp,
@@ -331,6 +332,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Event {
+    TrackEnded,
     Input(Action),
     Resize(u16, u16),
     Tick,
@@ -351,6 +353,8 @@ pub enum Effect {
     CancelScan,
     PlayTrack { title: String, artist: String },
     TogglePlayback,
+    LoadTrack(i64),
+    Stop,
     NextTrack,
     PrevTrack,
     SetVolume(u8),
@@ -606,6 +610,7 @@ pub struct MockFolderEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockQueueItem {
+    pub id: i64,
     pub title: String,
     pub artist: String,
     pub state: &'static str,
@@ -640,6 +645,7 @@ pub struct MockEqBand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockDevice {
+    pub id: String,
     pub name: String,
     pub status: &'static str,
     pub available: bool,
@@ -675,6 +681,10 @@ pub struct AppState {
     pub duration_sec: u32,
     pub volume: u8,
     pub active_device: String,
+    pub device_id: String,
+    pub signal: String,
+    pub playing_id: Option<i64>,
+    pub restart_previous: bool,
 
     // Route-specific interactive state
     pub track_sort: TrackSort,
@@ -805,6 +815,10 @@ impl AppState {
             mouse_enabled,
 
             transport: TransportStatus::Playing,
+            device_id: String::new(),
+            signal: String::new(),
+            playing_id: None,
+            restart_previous: false,
             current_title: "One Summer".to_string(),
             current_artist: "Mali".to_string(),
             current_album: "Evening Songs".to_string(),
@@ -900,16 +914,19 @@ impl AppState {
             ],
             queue: vec![
                 MockQueueItem {
+                    id: 1,
                     title: "One Summer".to_string(),
                     artist: "Mali".to_string(),
                     state: "Playing",
                 },
                 MockQueueItem {
+                    id: 2,
                     title: "Night Bus".to_string(),
                     artist: "Lum".to_string(),
                     state: "Next",
                 },
                 MockQueueItem {
+                    id: 3,
                     title: "เพลงกลางคืน".to_string(),
                     artist: "มาลี".to_string(),
                     state: "Queued",
@@ -950,16 +967,19 @@ impl AppState {
             eq_bands,
             devices: vec![
                 MockDevice {
+                    id: String::new(),
                     name: "System default (Speakers)".to_string(),
                     status: "active",
                     available: true,
                 },
                 MockDevice {
+                    id: String::new(),
                     name: "USB DAC".to_string(),
                     status: "connected",
                     available: true,
                 },
                 MockDevice {
+                    id: String::new(),
                     name: "Studio DAC".to_string(),
                     status: "unavailable",
                     available: false,
@@ -1042,7 +1062,15 @@ impl AppState {
             None => (Route::Library, &RouteContext::TopLevel),
         };
         let q = self.help_filter.trim().to_lowercase();
-        live_key_bindings(context_route, context_ctx)
+        let mut bindings = live_key_bindings(context_route, context_ctx);
+        if self.live_browse {
+            bindings.push(KeyBinding {
+                keys: "x",
+                description: "Stop playback",
+                scope: "Global",
+            });
+        }
+        bindings
             .into_iter()
             .filter(|b| {
                 q.is_empty()
@@ -1320,7 +1348,7 @@ impl AppState {
         id
     }
 
-    fn sync_empty_view_state(&mut self) {
+    pub(crate) fn sync_empty_view_state(&mut self) {
         let len = self.active_list_len();
         let route = self.current_route();
         let frame = self.current_frame_mut();
@@ -1421,6 +1449,15 @@ impl AppState {
 /// Synchronous reducer translating `Event` into state transitions and `Effect`s.
 pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
     match event {
+        Event::TrackEnded => {
+            if let Some(i) = state
+                .queue
+                .iter()
+                .position(|q| Some(q.id) == state.playing_id)
+            {
+                state.play_entry(i + 1, effects);
+            }
+        }
         Event::Shutdown => {
             state.should_quit = true;
         }
@@ -1430,7 +1467,10 @@ pub fn reduce(state: &mut AppState, event: Event, effects: &mut Vec<Effect>) {
             state.dirty = true;
         }
         Event::Tick => {
-            if state.transport == TransportStatus::Playing && state.duration_sec > 0 {
+            if !state.live_browse
+                && state.transport == TransportStatus::Playing
+                && state.duration_sec > 0
+            {
                 state.position_sec = (state.position_sec + 1).min(state.duration_sec);
                 state.dirty = true;
             }
@@ -1647,6 +1687,14 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.push_route(frame, effects);
             }
         }
+        Action::Stop => state.stop_playback(effects),
+        Action::TogglePlayPause if state.live_browse => {
+            if state.playing_id.is_some() {
+                effects.push(Effect::TogglePlayback);
+            } else {
+                state.play_entry(0, effects);
+            }
+        }
         Action::TogglePlayPause => {
             state.transport = match state.transport {
                 TransportStatus::Playing => TransportStatus::Paused,
@@ -1655,6 +1703,19 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             };
             effects.push(Effect::TogglePlayback);
             state.dirty = true;
+        }
+        Action::NextTrack | Action::PrevTrack if state.live_browse => {
+            let index = state
+                .queue
+                .iter()
+                .position(|q| Some(q.id) == state.playing_id);
+            let target = match (index, action) {
+                (None, _) => 0,
+                (Some(i), Action::NextTrack) => i + 1,
+                (Some(i), _) if state.restart_previous => i,
+                (Some(i), _) => i.saturating_sub(1),
+            };
+            state.play_entry(target, effects);
         }
         Action::NextTrack => {
             if state.queue.len() > 1 {
@@ -1694,12 +1755,16 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             state.dirty = true;
         }
         Action::SeekForward if state.current_route() == Route::Playing => {
-            state.position_sec = state.position_sec.saturating_add(5).min(state.duration_sec);
+            if !state.live_browse {
+                state.position_sec = state.position_sec.saturating_add(5).min(state.duration_sec);
+            }
             effects.push(Effect::SeekDeltaSec(5));
             state.dirty = true;
         }
         Action::SeekBackward if state.current_route() == Route::Playing => {
-            state.position_sec = state.position_sec.saturating_sub(5);
+            if !state.live_browse {
+                state.position_sec = state.position_sec.saturating_sub(5);
+            }
             effects.push(Effect::SeekDeltaSec(-5));
             state.dirty = true;
         }
@@ -1841,6 +1906,9 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
             let sel = state.current_frame().selected;
             match state.current_route() {
                 Route::Queue if sel < state.queue.len() => {
+                    if state.live_browse && Some(state.queue[sel].id) == state.playing_id {
+                        reduce_action(state, Action::Stop, effects);
+                    }
                     state.queue.remove(sel);
                     state.sync_empty_view_state();
                     state.dirty = true;
@@ -2122,6 +2190,44 @@ fn jump_selection(state: &mut AppState, to_first: bool, effects: &mut Vec<Effect
     }
 }
 
+impl AppState {
+    pub(crate) fn stop_playback(&mut self, effects: &mut Vec<Effect>) {
+        self.playing_id = None;
+        for item in &mut self.queue {
+            item.state = "Queued";
+        }
+        self.position_sec = 0;
+        self.duration_sec = 0;
+        self.current_title = "No track".into();
+        self.current_artist.clear();
+        self.current_album.clear();
+        self.signal.clear();
+        self.transport = TransportStatus::Idle;
+        effects.push(Effect::Stop);
+        self.dirty = true;
+    }
+
+    fn play_entry(&mut self, index: usize, effects: &mut Vec<Effect>) {
+        let Some(item) = self.queue.get(index) else {
+            self.stop_playback(effects);
+            return;
+        };
+        self.playing_id = Some(item.id);
+        self.current_title.clone_from(&item.title);
+        self.current_artist.clear();
+        self.current_album.clear();
+        self.position_sec = 0;
+        self.duration_sec = 0;
+        self.restart_previous = false;
+        self.status_notice = Some("Opening track…".into());
+        effects.push(Effect::LoadTrack(item.id));
+        for (i, item) in self.queue.iter_mut().enumerate() {
+            item.state = if i == index { "Current" } else { "Queued" };
+        }
+        self.dirty = true;
+    }
+}
+
 fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
     if state.focus == FocusPane::Nav {
         state.focus = FocusPane::Content;
@@ -2137,6 +2243,27 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
     if state.catalog_view().is_some() {
         use crate::db::browse::View;
         let selected = state.current_frame().selected;
+        if let Some(page) = &state.catalog_pages
+            && let Some(id) = page.current.rows.get(selected).and_then(|r| r.track_id())
+        {
+            state.queue = page
+                .current
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    Some(MockQueueItem {
+                        id: row.track_id()?,
+                        title: row.label.clone(),
+                        artist: String::new(),
+                        state: "Queued",
+                    })
+                })
+                .collect();
+            if let Some(index) = state.queue.iter().position(|item| item.id == id) {
+                state.play_entry(index, effects);
+            }
+            return;
+        }
         if let Some(row) = state
             .catalog_pages
             .as_ref()
@@ -2158,6 +2285,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         return;
     }
     let frame = state.current_frame().clone();
+    if state.live_browse && frame.route == Route::Queue {
+        state.play_entry(frame.selected, effects);
+        return;
+    }
     match (frame.route, &frame.context) {
         (Route::Library, _) => {
             if let Some(root) = state.roots.get(frame.selected).cloned() {
@@ -2269,6 +2400,10 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
         }
         (Route::Devices, _) => {
             if let Some(dev) = state.devices.get(frame.selected).cloned() {
+                if state.live_browse {
+                    effects.push(Effect::SelectDevice { name: dev.id });
+                    return;
+                }
                 if dev.available {
                     state.active_device = dev.name.clone();
                     state.current_frame_mut().view_state = ViewState::Ready;
@@ -2316,6 +2451,11 @@ fn start_mock_playback(
     artist: String,
     effects: &mut Vec<Effect>,
 ) {
+    if state.live_browse {
+        state.status_notice = Some("Choose a catalog track to play".into());
+        state.dirty = true;
+        return;
+    }
     state.current_title = title.clone();
     state.current_artist = artist.clone();
     state.transport = TransportStatus::Playing;

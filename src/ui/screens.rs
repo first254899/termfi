@@ -342,7 +342,7 @@ fn build_route_rows(
             crate::db::browse::View::Tracks(crate::db::browse::Filter::Album(_), _) => {
                 "Disc/track order"
             }
-            crate::db::browse::View::Tracks(..) => "[s] Sort   PgUp/PgDn: browse",
+            crate::db::browse::View::Tracks(..) => "Enter: play   [s] Sort   PgUp/PgDn: browse",
             _ => "Enter: open   PgUp/PgDn: browse",
         };
         return (
@@ -540,6 +540,13 @@ fn build_route_rows(
                 ".".repeat(progress_slots.saturating_sub(filled)),
                 format_mmss(state.duration_sec)
             );
+            if state.live_browse {
+                return (
+                    Some(hdr),
+                    vec![state.signal.clone(), state.active_device.clone(), bar],
+                    Some("Left/Right: seek 5s   Space: play/pause   x: stop".into()),
+                );
+            }
             let rows = vec![
                 "FLAC  44.1 kHz  24 bit  stereo".to_string(),
                 format!("Shared -> 48 kHz float   {}", state.active_device),
@@ -572,7 +579,14 @@ fn build_route_rows(
             (
                 Some(hdr),
                 rows,
-                Some("Shift+K/J: move    Del: remove".to_string()),
+                Some(
+                    if state.live_browse {
+                        "Enter: play   Shift+K/J: move   Del: remove"
+                    } else {
+                        "Shift+K/J: move    Del: remove"
+                    }
+                    .to_string(),
+                ),
             )
         }
         (Route::Playlists, _) => {
@@ -676,7 +690,9 @@ fn build_route_rows(
                 .devices
                 .iter()
                 .map(|d| {
-                    let star = if d.name == state.active_device {
+                    let star = if (state.live_browse && d.id == state.device_id)
+                        || (!state.live_browse && d.name == state.active_device)
+                    {
                         "* "
                     } else {
                         "  "

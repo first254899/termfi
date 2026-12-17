@@ -228,7 +228,14 @@ fn run_app_loop<B: Backend, E: EventSource>(
 where
     B::Error: std::fmt::Display,
 {
-    drive(terminal, events, state, shutdown, effects, (None, None))
+    drive(
+        terminal,
+        events,
+        state,
+        shutdown,
+        effects,
+        (None, None, None),
+    )
 }
 
 fn drive<B, E>(
@@ -237,7 +244,11 @@ fn drive<B, E>(
     state: &mut AppState,
     shutdown: &AtomicBool,
     collected_effects: &mut Vec<Effect>,
-    workers: (Option<&crate::library::Library>, Option<&BrowseClient>),
+    workers: (
+        Option<&crate::library::Library>,
+        Option<&BrowseClient>,
+        Option<&crate::app::playback::Client>,
+    ),
 ) -> io::Result<()>
 where
     B: Backend,
@@ -254,6 +265,9 @@ where
     );
 
     while !state.should_quit && !shutdown.load(Ordering::Relaxed) {
+        if let Some(audio) = workers.2 {
+            audio.poll(state, collected_effects);
+        }
         if let Some(worker) = workers.0 {
             worker.poll(state, collected_effects);
         }
@@ -361,6 +375,7 @@ pub fn run_interactive_shell(
             revision,
             last_revision: std::cell::Cell::new(0),
         };
+        let audio = crate::app::playback::Client::start(scope, path, &mut state);
         let mut guard = TerminalGuard::enter(mouse_enabled)?;
         drive(
             guard.terminal_mut(),
@@ -368,7 +383,7 @@ pub fn run_interactive_shell(
             &mut state,
             &shutdown,
             &mut effects,
-            (Some(library), Some(&worker)),
+            (Some(library), Some(&worker), Some(&audio)),
         )
     })
 }
@@ -549,6 +564,42 @@ mod tests {
     }
 
     #[test]
+    fn live_playing_uses_endpoint_telemetry_and_stop_key() {
+        use crate::app::events::{RouteFrame, TransportStatus};
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.route_stack = vec![RouteFrame::top_level(Route::Playing)];
+        app.focus = FocusPane::Content;
+        app.active_device = "Studio headphones".into();
+        app.signal = "44100 Hz → Shared 48000 Hz".into();
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal.draw(|frame| render_app(&app, frame)).unwrap();
+        let text = buffer_to_text(terminal.backend().buffer());
+        assert!(text.contains("Studio headphones") && text.contains("44100 Hz"));
+        let mut effects = Vec::new();
+        for code in [
+            KeyCode::Right,
+            KeyCode::Left,
+            KeyCode::Char(' '),
+            KeyCode::Char('x'),
+        ] {
+            let event = translate_event(press(code), Route::Playing, false, false, false).unwrap();
+            reduce(&mut app, event, &mut effects);
+        }
+        assert_eq!(app.transport, TransportStatus::Idle);
+        assert_eq!(app.position_sec, 0);
+        assert_eq!(
+            effects,
+            [
+                Effect::SeekDeltaSec(5),
+                Effect::SeekDeltaSec(-5),
+                Effect::LoadTrack(1),
+                Effect::Stop
+            ]
+        );
+    }
+
+    #[test]
     fn catalog_revision_reloads_tracks_and_restores_the_selected_row() {
         use crate::app::events::Action;
         use crate::db::browse::{Filter, Seek, View, pages};
@@ -601,6 +652,19 @@ mod tests {
         assert_eq!(selected, 1);
         let rows = &app.catalog_pages.as_ref().unwrap().current.rows;
         assert_eq!(rows[selected].label, "Orbit");
+        app.focus = FocusPane::Content;
+        let mut effects = Vec::new();
+        reduce(&mut app, AppEvent::Input(Action::Enter), &mut effects);
+        assert_eq!(effects.pop(), Some(Effect::LoadTrack(1)));
+        assert_eq!(app.queue.iter().map(|q| q.id).collect::<Vec<_>>(), [2, 1]);
+        app.restart_previous = true;
+        reduce(&mut app, AppEvent::Input(Action::PrevTrack), &mut effects);
+        assert_eq!(effects.pop(), Some(Effect::LoadTrack(1)));
+        reduce(&mut app, AppEvent::Input(Action::PrevTrack), &mut effects);
+        assert_eq!(effects.pop(), Some(Effect::LoadTrack(2)));
+        reduce(&mut app, AppEvent::TrackEnded, &mut effects);
+        reduce(&mut app, AppEvent::TrackEnded, &mut effects);
+        assert_eq!(effects, [Effect::LoadTrack(1), Effect::Stop]);
     }
 
     #[test]

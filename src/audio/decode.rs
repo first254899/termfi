@@ -254,6 +254,15 @@ impl Decoder {
     }
 
     pub(super) fn seek(&mut self, path: &Path, target: u64) -> io::Result<()> {
+        self.seek_until(path, target, || false)
+    }
+
+    pub(super) fn seek_until(
+        &mut self,
+        path: &Path,
+        target: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<()> {
         if self
             .expected_frames
             .is_some_and(|end| target > end || (self.wav && target == end))
@@ -299,6 +308,9 @@ impl Decoder {
         }
         // shortcut: compressed seeks replay from the start until codec preroll is qualified.
         while next.frame < target {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             if !next.refill()? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -345,6 +357,10 @@ mod tests {
         let first = decoder.next_block(&mut pcm).unwrap().unwrap();
         assert_eq!(first.start_frame, 0);
         let expected = first.frames as u64;
+        assert_eq!(
+            decoder.seek_until(path, 1, || true).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
         assert!(decoder.seek(path, 12_000).is_err());
         let next = decoder.next_block(&mut pcm).unwrap().unwrap();
         assert_eq!(next.start_frame, expected);

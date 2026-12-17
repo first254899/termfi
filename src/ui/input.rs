@@ -140,6 +140,7 @@ fn translate_key(
         KeyCode::Char('h') | KeyCode::Backspace if !is_repeat => Some(Action::Back),
         KeyCode::Esc if !is_repeat => Some(Action::Cancel),
         KeyCode::Char(' ') if !is_repeat => Some(Action::TogglePlayPause),
+        KeyCode::Char('x') if !is_repeat => Some(Action::Stop),
         KeyCode::Char('n') if !is_repeat => {
             if route == Route::Playlists {
                 Some(Action::NewPlaylist)

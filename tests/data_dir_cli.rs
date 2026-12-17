@@ -120,6 +120,71 @@ fn wav_bytes(data: &[u8], channels: u16, bits: u16, float: bool) -> Vec<u8> {
 }
 
 #[test]
+fn missing_pinned_output_never_falls_back() {
+    let tmp = TempDir::new("missing_output");
+    let exe = tmp.path.join("termfi.exe");
+    fs::copy(env!("CARGO_BIN_EXE_termfi"), &exe).unwrap();
+    let run = Command::new(exe)
+        .args([
+            "--portable",
+            "--play-shared",
+            "absent.wav",
+            "--output",
+            "wasapi:missing",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("Pinned WASAPI output unavailable"));
+    assert!(!tmp.path.join("data/shared-output.txt").exists());
+}
+
+#[test]
+#[ignore = "plays a quiet 440 Hz tone through a named WASAPI endpoint"]
+fn native_shared_speakers() {
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let tmp = TempDir::new("shared");
+    let exe = tmp.path.join("termfi.exe");
+    fs::copy(env!("CARGO_BIN_EXE_termfi"), &exe).unwrap();
+    let path = tmp.path.join("tone.wav");
+    let pcm: Vec<_> = (0..44100)
+        .flat_map(|i| {
+            ((2000. * (std::f32::consts::TAU * 440. * i as f32 / 44100.).sin()) as i16)
+                .to_le_bytes()
+        })
+        .collect();
+    let mut wav = wav_bytes(&pcm, 1, 16, false);
+    wav[24..28].copy_from_slice(&44100u32.to_le_bytes());
+    wav[28..32].copy_from_slice(&88200u32.to_le_bytes());
+    fs::write(&path, &wav).unwrap();
+    for selection in [Some(id.as_str()), None, Some("default")] {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["--portable", "--volume", "10", "--play-shared"])
+            .arg(&path);
+        if let Some(value) = selection {
+            cmd.args(["--output", value]);
+        }
+        let start = std::time::Instant::now();
+        let run = cmd.output().unwrap();
+        let elapsed = start.elapsed();
+        let status = String::from_utf8_lossy(&run.stdout);
+        println!("{elapsed:?} {status}");
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(status.contains("Shared | 44100 Hz") && status.contains(", 0 underruns"));
+        assert!(status.contains("estimated source frame 44100"));
+        assert!(elapsed.as_millis() >= 950);
+        if selection != Some("default") {
+            assert!(status.contains(&id));
+        }
+    }
+    assert_eq!(fs::read(path).unwrap(), wav);
+}
+
+#[test]
 fn cli_decode_seek_retains_stereo_channels_and_integer_precision() {
     let tmp = TempDir::new("decode_precision");
     let media = tmp.path.join("เสียง 24.bin");

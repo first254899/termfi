@@ -472,6 +472,105 @@ impl Fixture {
 }
 
 #[test]
+#[ignore = "native silent transport, set TERMFI_TEST_OUTPUT and optionally TERMFI_TEST_UNPLUG"]
+fn native_transport_recovery() {
+    use crate::app::{
+        events::{AppState, TransportStatus},
+        playback::Client,
+    };
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let f = Fixture::new();
+    let path = f.root.path.join("transport.wav");
+    let len = 44100u32 * 2 * 210;
+    let unplug = std::env::var("TERMFI_TEST_UNPLUG").unwrap_or_default();
+    assert!(matches!(
+        unplug.as_str(),
+        "" | "paused" | "playing" | "both"
+    ));
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + len).to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(44100u32.to_le_bytes());
+    wav.extend(88200u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(len.to_le_bytes());
+    wav.resize(44 + len as usize, 0);
+    fs::write(&path, &wav).unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().0);
+    let track = f.count("SELECT id FROM tracks");
+    let db = f.temp.0.join("library.sqlite3");
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        let client = Client::start(scope, &db, &mut app);
+        let mut step = |mut effects: Vec<Effect>, status: TransportStatus, min: u32| {
+            let until = Instant::now()
+                + Duration::from_secs(
+                    if status == TransportStatus::DeviceLost || effects.is_empty() {
+                        180
+                    } else {
+                        15
+                    },
+                );
+            loop {
+                client.poll(&mut app, &mut effects);
+                effects.clear();
+                if app.transport == status && app.position_sec >= min && app.device_id == id {
+                    println!(
+                        "{status:?} {}s {} {}",
+                        app.position_sec, app.active_device, app.signal
+                    );
+                    return app.position_sec;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "wanted {status:?} at {min}, got {:?} at {} {:?}",
+                    app.transport,
+                    app.position_sec,
+                    app.status_notice
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        use TransportStatus::*;
+        step(
+            vec![
+                Effect::SelectDevice { name: id.clone() },
+                Effect::LoadTrack(track),
+            ],
+            Playing,
+            1,
+        );
+        let at = step(vec![Effect::TogglePlayback], Paused, 1);
+        let sought = step(
+            vec![
+                Effect::SeekDeltaSec(5),
+                Effect::SeekDeltaSec(5),
+                Effect::SeekDeltaSec(-5),
+            ],
+            Paused,
+            at + 5,
+        );
+        assert_eq!(sought, at + 5);
+        if matches!(unplug.as_str(), "paused" | "both") {
+            println!("UNPLUG NOW (paused)");
+            assert_eq!(step(vec![], DeviceLost, 0), sought);
+            println!("RECONNECT NOW (paused)");
+            assert_eq!(step(vec![], Paused, 0), sought);
+        }
+        step(vec![Effect::TogglePlayback], Playing, sought + 1);
+        if matches!(unplug.as_str(), "playing" | "both") {
+            println!("UNPLUG NOW (playing)");
+            let lost = step(vec![], DeviceLost, 0);
+            println!("RECONNECT NOW (playing)");
+            step(vec![], Playing, lost + 1);
+        }
+        step(vec![Effect::Stop], Idle, 0);
+    });
+    assert_eq!(fs::read(path).unwrap(), wav);
+}
+
+#[test]
 fn detach_rejects_reused_path_and_reattaches_original_with_history() {
     let f = Fixture::new();
     fs::write(

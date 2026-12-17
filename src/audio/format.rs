@@ -18,6 +18,27 @@ impl PartialEq for Format {
 }
 
 impl Format {
+    pub fn sample_width(&self) -> usize {
+        use SampleFormat::*;
+        match self.storage {
+            U8 | S8 => 1,
+            U16 | S16 => 2,
+            U24 | S24 => 3,
+            U32 | S32 | F32 => 4,
+            F64 => 8,
+        }
+    }
+
+    pub fn silence(&self) -> Vec<u8> {
+        use SampleFormat::*;
+        let width = self.sample_width();
+        let mut sample = vec![0; width];
+        if matches!(self.storage, U8 | U16 | U24 | U32) {
+            sample[width - 1] = 128
+        }
+        sample.repeat(self.channels.count())
+    }
+
     pub fn from_buffer(
         buffer: &GenericAudioBufferRef<'_>,
         valid_bits: Option<u32>,

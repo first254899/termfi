@@ -44,7 +44,7 @@ pub(crate) fn reparse(meta: &fs::Metadata) -> bool {
 }
 
 // The first eight bytes identify the volume. The rest identify the opened object.
-fn inspect(path: &Path) -> io::Result<([u8; 24], fs::Metadata)> {
+pub(crate) fn inspect(path: &Path) -> io::Result<([u8; 24], fs::Metadata)> {
     let file = File::options()
         .access_mode(0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)

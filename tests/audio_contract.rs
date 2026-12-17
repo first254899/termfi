@@ -1,16 +1,16 @@
-//! Hardware-free qualification of planned dependencies. No production decoder yet.
+//! Hardware-free audio qualification.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Cursor;
 
 use lofty::prelude::{Accessor, TaggedFileExt};
 use lofty::probe::Probe;
-use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::atomic::Ordering::Relaxed;
 use symphonia::core::formats::{TrackType, probe::Hint};
 use symphonia::core::io::MediaSourceStream;
 
-#[path = "audio/render.rs"]
-mod render;
+#[path = "../src/audio/delivery.rs"]
+mod delivery;
 
 fn wav(samples: &[i16]) -> Vec<u8> {
     let mut bytes = b"RIFF".to_vec();
@@ -118,85 +118,91 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOC: Meter = Meter;
 
-struct Sink {
-    tx: Producer<i16>,
-    rx: Consumer<i16>,
-    generation: u64,
-    paused: bool,
-    position: usize,
-}
+#[path = "audio/render.rs"]
+mod render;
+use render::request;
 
-impl Sink {
-    fn new() -> Self {
-        let (tx, rx) = RingBuffer::new(4);
-        Self {
-            tx,
-            rx,
-            generation: 1,
-            paused: false,
-            position: 0,
-        }
-    }
-
-    fn submit(&mut self, generation: u64, frames: &[i16]) -> bool {
-        generation == self.generation && self.tx.push_entire_slice(frames).is_ok()
-    }
-
-    fn seek(&mut self, position: usize) {
-        (self.tx, self.rx) = RingBuffer::new(4);
-        self.generation += 1;
-        self.position = position;
-    }
-
-    fn stop(&mut self) {
-        self.seek(0);
-        self.paused = true;
-    }
-
-    fn request<const N: usize>(&mut self) -> [i16; N] {
-        let mut block = [99; N];
-        HEAP.set(Some(0));
-        let media = render::fill(&mut self.rx, self.paused, &mut block);
-        assert_eq!(HEAP.replace(None), Some(0));
-        self.position += media;
-        block
-    }
+#[test]
+fn wrap_and_underrun_keep_frame_order_and_device_clock() {
+    let (mut feed, mut sink, mut clock) = delivery::stream(16, 1, vec![0, 128], 7, 42).unwrap();
+    feed.configure_period(1);
+    let counts = sink.counters();
+    assert_eq!(clock.entry, 7);
+    assert_eq!(feed.write(&[1]), None);
+    assert_eq!(feed.write(&[1, 2]), Some(2));
+    assert_eq!(request::<2>(&mut sink, false), [0, 128]);
+    assert_eq!(feed.write(&[3, 4, 5, 6]), Some(4));
+    assert_eq!(request::<4>(&mut sink, false), [1, 2, 3, 4]);
+    assert_eq!(feed.write(&[7, 8, 9, 10, 11, 12, 13, 14]), Some(6));
+    assert_eq!(feed.write(&[13, 14]), Some(0));
+    assert_eq!(
+        request::<10>(&mut sink, false),
+        [5, 6, 7, 8, 9, 10, 11, 12, 0, 128]
+    );
+    assert_eq!(clock.advance(2), 1);
+    assert_eq!(clock.advance(1), 1);
+    assert_eq!(clock.advance(8), 6);
+    assert_eq!(clock.source_position(16), 48);
+    sink.present(std::time::Duration::from_millis(125), 16);
+    assert_eq!(counts.presented.load(Relaxed), 6);
+    assert_eq!(clock.counts.underruns.load(Relaxed), 1);
+    assert_eq!(clock.counts.silence.load(Relaxed), 2);
+    assert_eq!(clock.counts.media.load(Relaxed), 6);
 }
 
 #[test]
-fn wrap_full_ring_and_underrun_keep_media_clock_and_sample_order() {
-    let mut sink = Sink::new();
-    assert!(sink.submit(1, &[1, 2, 3]));
-    assert!(!sink.submit(1, &[4, 5]));
-    assert_eq!(sink.request::<2>(), [1, 2]);
-    assert!(sink.submit(1, &[4, 5, 6]));
-    assert!(!sink.submit(1, &[7]));
-    assert_eq!(sink.request::<5>(), [3, 4, 5, 6, 0]);
-    assert_eq!(sink.request::<3>(), [0; 3]);
-    assert_eq!(sink.position, 6);
+fn source_clock_scales_media_across_silence_and_fractional_spans() {
+    let (mut feed, mut sink, mut clock) = delivery::stream(48000, 480, vec![0], 7, 42).unwrap();
+    feed.write(&[1; 160]).unwrap();
+    feed.finish();
+    request::<1>(&mut sink, false);
+    request::<159>(&mut sink, false);
+    request::<16>(&mut sink, false);
+    clock.advance(1);
+    assert_eq!(clock.source_position(44100), 42);
+    clock.advance(160);
+    assert_eq!(clock.source_position(44100), 42 + 147);
+    clock.advance(176);
+    assert_eq!(clock.source_position(96000), 42 + 320);
+    clock.advance(0);
+    assert_eq!(clock.source_position(44100), 42 + 147);
 }
 
 #[test]
 fn paused_seek_switch_and_stop_invalidate_stale_frames() {
-    let mut sink = Sink::new();
-    assert!(sink.submit(1, &[10, 11]));
-    assert_eq!(sink.request::<1>(), [10]);
-    sink.paused = true;
-    sink.seek(42);
-    assert!(!sink.submit(1, &[12]));
-    assert!(sink.submit(2, &[20, 21]));
-    assert_eq!(sink.request::<1>(), [0]);
-    assert_eq!(sink.position, 42);
-    sink.paused = false;
-    assert_eq!(sink.request::<1>(), [20]);
-    sink.seek(0); // Switch to the next track.
-    assert!(!sink.submit(2, &[22]));
-    assert!(sink.submit(3, &[30, 31]));
-    assert_eq!(sink.request::<1>(), [30]);
-    sink.stop();
-    assert!(!sink.submit(3, &[32]));
-    assert_eq!(sink.request::<2>(), [0, 0]);
-    assert_eq!(sink.position, 0);
+    let (mut old, mut sink, clock) = delivery::stream(40, 1, vec![128], 1, 0).unwrap();
+    old.write(&[1, 2, 3, 4]).unwrap();
+    assert_eq!(request::<1>(&mut sink, true), [128]);
+    let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(7));
+    sink.generation = Some((generation.clone(), 7));
+    generation.store(8, std::sync::atomic::Ordering::Release);
+    assert_eq!(request::<2>(&mut sink, false), [128; 2]);
+    assert_eq!(clock.counts.media.load(Relaxed), 0);
+    clock.counts.stopped.store(true, Relaxed);
+    assert_eq!(old.write(&[5]), None);
+    assert_eq!(request::<2>(&mut sink, false), [128; 2]);
+    let (mut next, mut sink, mut clock) = delivery::stream(40, 1, vec![128], 2, 42).unwrap();
+    next.write(&[20]).unwrap();
+    next.finish();
+    assert_eq!(request::<3>(&mut sink, false), [20, 128, 128]);
+    assert_eq!(clock.advance(3), 1);
+    assert_eq!(clock.source_position(40), 43);
+    assert_eq!(clock.counts.underruns.load(Relaxed), 0);
+    assert!(delivery::stream(384000, 1, vec![0; 512], 1, 0).is_none());
+}
+
+#[test]
+fn full_ledger_preserves_pending_media() {
+    let (mut feed, mut sink, mut clock) = delivery::stream(1200, 1, vec![0], 1, 0).unwrap();
+    feed.write(&[1; 257]).unwrap();
+    feed.finish();
+    for _ in 0..256 {
+        assert_eq!(request::<1>(&mut sink, false), [1]);
+    }
+    assert_eq!(request::<1>(&mut sink, false), [0]);
+    assert_eq!(clock.advance(257), 256);
+    assert_eq!(request::<1>(&mut sink, false), [1]);
+    assert_eq!(clock.advance(258), 257);
 }
 
 // Reference policy over a persisted shuffle permutation, pending TF-06/07.
@@ -204,7 +210,7 @@ fn paused_seek_switch_and_stop_invalidate_stale_frames() {
 // manual next always consumes another slot, and repeat-all starts a new cycle.
 #[test]
 fn shuffled_queue_repeats_by_entry_and_exhausts_once() {
-    let mut sink = Sink::new();
+    let mut current = None;
     let slots = [(12, 7), (13, 9), (11, 7)];
     let mut cursor = 0;
     let mut next = |mode: &str, manual: bool| {
@@ -214,14 +220,16 @@ fn shuffled_queue_repeats_by_entry_and_exhausts_once() {
             } else if mode == "all" {
                 cursor = 0;
             } else {
-                sink.stop();
+                current = None;
                 return None;
             }
         }
-        sink.seek(0);
         let (entry, track) = slots[cursor];
-        assert!(sink.submit(sink.generation, &[track]));
-        Some((entry, sink.request::<1>()[0]))
+        let (mut feed, mut sink, clock) = delivery::stream(40, 1, vec![0], entry, 0).unwrap();
+        feed.write(&[track]).unwrap();
+        feed.finish();
+        current = Some(clock);
+        Some((entry, request::<1>(&mut sink, false)[0]))
     };
     assert_eq!(next("one", false), Some((12, 7)));
     assert_eq!(next("one", true), Some((13, 9)));
@@ -230,6 +238,5 @@ fn shuffled_queue_repeats_by_entry_and_exhausts_once() {
     assert_eq!(next("off", false), Some((13, 9)));
     assert_eq!(next("off", false), Some((11, 7)));
     assert_eq!(next("off", false), None);
-    assert_eq!(sink.position, 0);
-    assert_eq!(sink.request::<2>(), [0; 2]);
+    assert!(current.is_none());
 }
