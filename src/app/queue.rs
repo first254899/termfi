@@ -40,6 +40,7 @@ pub(crate) enum Edit {
     Append(i64),
     Start(i64),
     Select(Option<i64>),
+    Joined(i64),
     Next(Option<i64>),
     Swap(i64, i64),
     Remove(i64),
@@ -139,6 +140,7 @@ fn apply(tx: &Transaction<'_>, expected: i64, edit: Edit) -> rusqlite::Result<Sn
                 }
             }
             Edit::Select(id) | Edit::Next(id) => next = id,
+            Edit::Joined(id) => next = Some(id),
             Edit::Swap(a, b) => {
                 let pos = |id: i64| {
                     tx.query_row("SELECT pos FROM queue_entries WHERE id=?1", [id], |r| {
@@ -300,6 +302,19 @@ impl Client {
 }
 
 impl AppState {
+    pub(super) fn successor(&self) -> Option<(i64, i64)> {
+        if self.queue_state.shuffle != Mode::Off || self.queue_state.repeat == Repeat::One {
+            return None;
+        }
+        let current = self.playing_id?;
+        if self.queue.last()?.id == current {
+            return None;
+        }
+        let index = self.queue.iter().position(|q| q.id == current)?;
+        let item = self.queue.get(index + 1)?;
+        Some((item.id, item.track_id))
+    }
+
     pub(crate) fn request_queue(&mut self, edit: Edit) {
         if self.queue_state.pending.is_some() {
             self.status_notice = Some("Queue edit pending. Retry shortly.".into());
@@ -399,7 +414,15 @@ impl AppState {
         let ended = self.queue_state.deferred_end.take();
         let before = self.playing_id;
         match result {
-            Err(e) => self.status_notice = Some(format!("Queue unchanged. Retry: {e}")),
+            Err(e) => {
+                if matches!(edit, Edit::Joined(_)) && !stop {
+                    self.stop_playback(effects);
+                    self.request_queue(Edit::Restore);
+                    self.status_notice = Some(format!("Join not saved. Restoring queue: {e}"));
+                    return;
+                }
+                self.status_notice = Some(format!("Queue unchanged. Retry: {e}"));
+            }
             Ok(snapshot) => {
                 let selected = self.current_frame().selected;
                 let bookmark = self.queue.get(selected).map(|q| q.id);
@@ -611,6 +634,22 @@ mod tests {
             "select + draw p50 {:?} p95 {:?} max {:?}",
             samples[49], samples[94], samples[99]
         );
+    }
+
+    #[test]
+    fn failed_join_stops_and_restores_last_committed_entry_paused() {
+        let (mut db, mut app) = setup();
+        db.execute_batch(
+            "INSERT INTO queue_entries VALUES(1,42,0),(2,73,1);
+            UPDATE session SET entry_id=1;",
+        )
+        .unwrap();
+        app.playing_id = Some(2);
+        let mut effects = vec![];
+        app.finish_queue(Edit::Joined(2), Err("disk full".into()), &mut effects);
+        assert_eq!(effects, [Effect::Stop]);
+        assert_eq!(commit(&mut db, &mut app), [Effect::LoadPaused(42, 0)]);
+        assert_eq!(app.playing_id, Some(1));
     }
 
     #[test]

@@ -1,5 +1,46 @@
 # Verification and release evidence
 
+## TF-08.1 source joins
+
+The playback worker pre-opens the next sequential entry within two seconds
+of the declared end. It checks the queue revision and transport generation
+before switching decoders. Matching sources keep one shared stream, DSP
+and resampler. Only the final source drains the tail. The presentation
+clock splits history and triggers the session entry update. A failed
+session update stops playback and restores the committed entry paused.
+
+| Pair | Reference and result |
+|---|---|
+| WAV PCM S16 mono 44.1 kHz | Two 6,615-frame clips including a marked successor matched continuous PCM at 48 kHz, 14,400 stereo F32 frames. |
+| FLAC S16 mono 44.1 kHz | Two 6,615-frame clips matched 14,400 stereo F32 frames at 48 kHz. |
+| FLAC 24-bit stereo 48 kHz | Two 480-frame extrema clips shorter than prefill matched 960 frames at 48 kHz and 882 frames at 44.1 kHz. |
+| WAV float, MP3, AAC, ALAC, Vorbis | Unqualified. Ordinary transitions preserve existing decoder trim behavior. |
+| Opus | Index only. |
+
+Only matching codec, sample format, precision, channel layout and rate with
+known lengths are eligible. Shuffle, repeat-one, wraparound and insufficient
+lookahead use ordinary transitions. The worker stages one successor. A run
+of very short clips can exhaust it before the next queue acknowledgement.
+
+Run `cargo test --locked --bin termfi join` for byte comparisons and queue
+failure cases. The simulated endpoint requests 647, 951 and 721 frames in
+rotation. Tests also reject bad headers, empty files, mismatched formats,
+MP3 padding and stale queue revisions. Edits after append invalidate the
+stream and re-prime from the presented position.
+
+On 2026-12-18, setting `TERMFI_TEST_OUTPUT` to the AB13X ID and running
+`cargo test --locked --bin termfi native_gapless_join -- --ignored --nocapture`
+played two queue entries for one silent two-second WAV. Speakers (AB13X
+USB Audio), driver 10.0.26100.10248, converted mono 44.1 kHz S16 to shared
+48 kHz stereo F32 with a 480-frame period. The join had zero reported
+underruns. SQLite selected entry 2 and recorded two ended intervals of
+2,000 ms within 1 ms. This does not establish audible or DAC continuity.
+
+Windows x64 MSVC used stable rustc 1.100.1 (20ddd0171), SDK 10.0.26100.0
+and the unchanged lockfile. CPAL 0.18.2 and Rubato 0.16.2 disable defaults.
+Rtrb 0.4.1 uses defaults. Symphonia 0.6.1 disables defaults and enables
+mp3, flac, wav, pcm, aac, isomp4, alac, ogg, vorbis and all-meta.
+
 ## TF-07.2 MVP follow-up, 2026-12-18
 
 With the same Windows toolchain and locked features as the session build,

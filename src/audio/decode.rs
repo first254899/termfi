@@ -59,6 +59,16 @@ pub(super) struct Block<'a> {
 }
 
 impl Decoder {
+    // Only these demuxers provide a verified PCM length without lossy priming.
+    pub(super) fn join_length(&self) -> Option<u64> {
+        self.expected_frames
+            .filter(|&n| n > 0 && self.frame <= n && matches!(self.name, "WAV PCM" | "FLAC"))
+    }
+
+    pub(super) fn position(&self) -> u64 {
+        self.frame
+    }
+
     pub(super) fn open(path: &Path, track_id: Option<u32>) -> io::Result<Self> {
         let (mut file, offset) = open_file(path)?;
         file.seek(SeekFrom::Start(offset))?;

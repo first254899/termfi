@@ -168,7 +168,7 @@ pub(crate) fn saved_device(pin: &std::path::Path) -> io::Result<String> {
 }
 
 pub(crate) struct Endpoint {
-    stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
     pub(super) out: Output,
     pub(super) rate: u32,
     pub(super) channels: usize,
@@ -177,6 +177,27 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub(super) fn simulated(rate: u32) -> (Self, delivery::Render) {
+        let (feed, render, clock) = delivery::stream(rate, 97, vec![0; 8], 1, 0).unwrap();
+        (
+            Self {
+                stream: None,
+                out: Output {
+                    feed,
+                    clock,
+                    last: 0,
+                    progress: Instant::now(),
+                },
+                rate,
+                channels: 2,
+                description: String::new(),
+                name: String::new(),
+            },
+            render,
+        )
+    }
+
     pub(crate) fn open(
         device: cpal::Device,
         entry: u32,
@@ -219,7 +240,7 @@ impl Endpoint {
         let description =
             format!("{rate} Hz {channels} ch F32 | {name} ({actual_id}) | period {period}");
         Ok(Self {
-            stream,
+            stream: Some(stream),
             out,
             rate,
             channels,

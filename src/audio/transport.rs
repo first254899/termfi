@@ -8,6 +8,9 @@ use std::path::Path;
 
 pub(crate) struct Playback {
     accounted: u64,
+    base: u64,
+    boundary: Option<u64>,
+    staged: Option<Source>,
     endpoint: Endpoint,
     decoder: Decoder,
     dsp: Dsp,
@@ -15,6 +18,27 @@ pub(crate) struct Playback {
     pcm: Vec<u8>,
     draining: bool,
     decode_error: Option<io::Error>,
+}
+
+struct Source {
+    decoder: Decoder,
+    pcm: Vec<u8>,
+}
+
+impl Source {
+    fn stage(path: &Path, format: &Format, codec: &str) -> io::Result<Option<Self>> {
+        let mut decoder = Decoder::open(path, None)?;
+        let mut pcm = Vec::new();
+        if decoder.name != codec
+            || decoder
+                .next_block(&mut pcm)?
+                .is_none_or(|b| b.format != format)
+            || decoder.join_length().is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self { decoder, pcm }))
+    }
 }
 
 impl Playback {
@@ -38,6 +62,9 @@ impl Playback {
         let dsp = Dsp::new(&format, endpoint.rate, endpoint.channels, volume)?;
         Ok(Self {
             accounted: start,
+            base: 0,
+            boundary: None,
+            staged: None,
             endpoint,
             decoder,
             dsp,
@@ -50,6 +77,26 @@ impl Playback {
 
     pub(crate) fn rate(&self) -> u32 {
         self.format.rate
+    }
+
+    pub(crate) fn near_end(&self) -> bool {
+        !self.draining
+            && self.boundary.is_none()
+            && self
+                .decoder
+                .join_length()
+                .is_some_and(|n| n - self.decoder.position() <= 2 * u64::from(self.rate()))
+    }
+
+    pub(crate) fn stage(&mut self, path: &Path) -> bool {
+        self.staged = Source::stage(path, &self.format, self.decoder.name)
+            .ok()
+            .flatten();
+        self.staged.is_some()
+    }
+
+    pub(crate) fn discard_stage(&mut self) {
+        self.staged = None;
     }
 
     pub(crate) fn signal(&self) -> String {
@@ -65,7 +112,31 @@ impl Playback {
 
     pub(crate) fn progress(&mut self) -> (u64, u64) {
         let _ = self.endpoint.out.poll();
-        progress(&self.endpoint.out.clock, self.rate(), &mut self.accounted)
+        let absolute = self.endpoint.out.clock.source_position(self.rate());
+        let cursor = absolute
+            .min(self.boundary.unwrap_or(u64::MAX))
+            .saturating_sub(self.base);
+        progress(cursor, &mut self.accounted)
+    }
+
+    pub(crate) fn at_boundary(&self) -> bool {
+        self.boundary == Some(self.base + self.accounted)
+    }
+
+    pub(crate) fn cross_boundary(&mut self) {
+        self.base += self.accounted;
+        self.accounted = 0;
+        self.boundary = None;
+    }
+
+    pub(crate) fn uninterrupted(&self) -> bool {
+        self.endpoint
+            .out
+            .clock
+            .counts
+            .underruns
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     pub(crate) fn lost(&self) -> bool {
@@ -77,7 +148,12 @@ impl Playback {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(crate) fn pump(&mut self, volume: u8, cancelled: &dyn Fn() -> bool) -> io::Result<bool> {
+    pub(crate) fn pump(
+        &mut self,
+        volume: u8,
+        cancelled: &dyn Fn() -> bool,
+        approve: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
         let out = &mut self.endpoint.out;
         if self.draining {
             if out.poll()? >= self.dsp.emitted {
@@ -90,7 +166,18 @@ impl Playback {
                 .push(&self.format, &self.pcm, |bytes| out.write(bytes, cancelled))?;
             match self.decoder.next_block(&mut self.pcm) {
                 Ok(Some(_)) => return Ok(false),
-                Ok(None) => {}
+                Ok(None) => {
+                    if let Some(next) = self.staged.take()
+                        && self.decoder.join_length() == Some(self.decoder.position())
+                        && !cancelled()
+                        && approve()
+                    {
+                        self.boundary = Some(self.base + self.decoder.position());
+                        self.decoder = next.decoder;
+                        self.pcm = next.pcm;
+                        return Ok(false);
+                    }
+                }
                 Err(e) => self.decode_error = Some(e),
             }
             self.dsp.finish(|bytes| out.write(bytes, cancelled))?;
@@ -101,8 +188,7 @@ impl Playback {
     }
 }
 
-fn progress(clock: &Clock, rate: u32, accounted: &mut u64) -> (u64, u64) {
-    let cursor = clock.source_position(rate);
+fn progress(cursor: u64, accounted: &mut u64) -> (u64, u64) {
     let delta = cursor.saturating_sub(*accounted);
     *accounted = cursor;
     (cursor, delta)
@@ -119,7 +205,7 @@ fn history_presentation_clock_excludes_seek_and_underrun() {
         assert_eq!(render.fill(&mut [0; 5280], false), 4800);
         for device in [0, 80, 80, 4800, 5280] {
             clock.advance(device);
-            heard += progress(&clock, 44100, &mut accounted).1;
+            heard += progress(clock.source_position(44100), &mut accounted).1;
         }
         assert_eq!(accounted, origin + 4410);
     }
@@ -204,5 +290,129 @@ impl FakeSink {
             return Err(io::Error::other("Incomplete PCM delivery"));
         }
         Ok(self.digest.finalize())
+    }
+}
+
+#[cfg(test)]
+mod joins {
+    use super::*;
+
+    fn compare(file: &str, frames: usize, output_rate: u32, approve: bool) {
+        let path = Path::new(file);
+        compare_pair(path, path, frames, output_rate, approve);
+    }
+
+    fn compare_pair(path: &Path, next: &Path, frames: usize, output_rate: u32, approve: bool) {
+        let (endpoint, mut render) = Endpoint::simulated(output_rate);
+        let mut player = Playback::open(path, 0, endpoint, 100, &|| false).unwrap();
+        assert!(player.near_end());
+        assert!(player.stage(next));
+        let mut input = Vec::new();
+        for part in [path, next].into_iter().take(if approve { 2 } else { 1 }) {
+            let mut decoder = Decoder::open(part, None).unwrap();
+            let mut block = Vec::new();
+            while decoder.next_block(&mut block).unwrap().is_some() {
+                input.extend_from_slice(&block);
+            }
+        }
+        let mut dsp = Dsp::new(&player.format, output_rate, 2, 100).unwrap();
+        let mut reference = Vec::new();
+        let mut write = |b: &[u8]| {
+            reference.extend_from_slice(b);
+            Ok(())
+        };
+        dsp.push(&player.format, &input, &mut write).unwrap();
+        dsp.finish(write).unwrap();
+        let total = frames * if approve { 2 } else { 1 };
+        let expected =
+            (total * output_rate as usize + player.rate() as usize / 2) / player.rate() as usize;
+        assert_eq!(reference.len(), expected * 8);
+        let mut actual = Vec::new();
+        let mut crossed = false;
+        let mut heard = 0;
+        for i in 0..1000 {
+            let done = player.pump(100, &|| false, || approve).unwrap();
+            let (cursor, delta) = player.progress();
+            heard += delta;
+            if player.at_boundary() {
+                player.cross_boundary();
+                assert!(approve && !crossed);
+                assert_eq!(cursor, frames as u64);
+                crossed = true;
+                heard += player.progress().1;
+            }
+            if done {
+                break;
+            }
+            let mut out = vec![0; [647, 951, 721][i % 3] * 8];
+            let n = render.fill(&mut out, false);
+            actual.extend_from_slice(&out[..n * 8]);
+            render.present(std::time::Duration::ZERO, output_rate);
+        }
+        assert_eq!(crossed, approve);
+        assert_eq!(actual.len(), reference.len());
+        assert!(actual == reference, "split and continuous PCM differ");
+        assert!(heard.abs_diff(total as u64) <= 1);
+        assert!(player.uninterrupted());
+    }
+
+    #[test]
+    fn split_matches_continuous_and_rejected_revision_drains_only_first() {
+        compare("tests/fixtures/flac-stereo-24.bin", 480, 48000, true);
+        compare("tests/fixtures/flac-stereo-24.bin", 480, 44100, true);
+        compare("tests/fixtures/wav-bare.bin", 6615, 48000, true);
+        compare("tests/fixtures/flac-bare.bin", 6615, 48000, true);
+        compare("tests/fixtures/wav-bare.bin", 6615, 48000, false);
+    }
+
+    #[test]
+    fn marked_wav_successor_and_bad_headers() {
+        use std::{fs, io::Write};
+        let path = Path::new("tests/fixtures/wav-bare.bin");
+        let next = std::env::temp_dir().join(format!(
+            "termfi-join-{:?}.wav",
+            windows::core::GUID::new().unwrap()
+        ));
+        let mut wav = fs::read(path).unwrap();
+        wav[44..48].copy_from_slice(&[0, 127, 0, 128]);
+        fs::File::create_new(&next)
+            .unwrap()
+            .write_all(&wav)
+            .unwrap();
+        compare_pair(path, &next, 6615, 48000, true);
+        let (endpoint, _) = Endpoint::simulated(48000);
+        let mut player = Playback::open(path, 0, endpoint, 100, &|| false).unwrap();
+        fs::write(&next, &wav[..23]).unwrap();
+        assert!(!player.stage(&next));
+        wav[4..8].copy_from_slice(&36u32.to_le_bytes());
+        wav[40..44].fill(0);
+        fs::write(&next, &wav[..44]).unwrap();
+        assert!(!player.stage(&next));
+        fs::remove_file(next).unwrap();
+    }
+
+    #[test]
+    fn padding_and_incompatible_formats_are_not_joined() {
+        let (endpoint, _) = Endpoint::simulated(48000);
+        let mp3 = Playback::open(
+            Path::new("tests/fixtures/mp3-bare.bin"),
+            0,
+            endpoint,
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert!(!mp3.near_end());
+        let (endpoint, _) = Endpoint::simulated(48000);
+        let mut player = Playback::open(
+            Path::new("tests/fixtures/flac-bare.bin"),
+            0,
+            endpoint,
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert!(!player.stage(Path::new("tests/fixtures/flac-stereo-24.bin")));
+        assert!(!player.stage(Path::new("tests/fixtures/wav-bare.bin")));
     }
 }
