@@ -715,6 +715,82 @@ mod tests {
     }
 
     #[test]
+    fn portable_session_preferences_round_trip_and_preserve_invalid_files() {
+        use crate::app::{
+            events::AppState,
+            preferences::{File, Ui},
+        };
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = TempDir::new("session_เพลง");
+        let root = tmp.path.join("data");
+        let owner = DataDirOwner::acquire_at(root.clone(), DataDirMode::Portable).unwrap();
+        let path = owner.paths().config_path.clone();
+        fs::write(root.join("shared-output.txt"), "wasapi:test\nSpeakers\n").unwrap();
+        let mut config = File::open(path.clone()).unwrap();
+        assert_eq!(config.prefs.output.device(), "wasapi:test");
+        let mut state = AppState::new_mock(String::new(), false);
+        config.prefs.apply(&mut state);
+        assert_eq!(state.volume, 50);
+        state.volume = 65;
+        state.mouse_enabled = true;
+        state.settings[0].value = "amber".into();
+        state.eq_preset = "Custom".into();
+        state.eq_bands[2].gain_db = -5;
+        config.prefs.update(Ui::capture(&state)).unwrap();
+        config
+            .prefs
+            .output
+            .pin("wasapi:เพลง".into(), "ลำโพง".into());
+        config.save().unwrap();
+        let first = fs::read(&path).unwrap();
+        config.prefs.volume = 40;
+        config.save().unwrap();
+        assert_eq!(fs::read(root.join("config.toml.bak")).unwrap(), first);
+        drop(owner);
+        let _owner = DataDirOwner::acquire_at(root.clone(), DataDirMode::Portable).unwrap();
+        let mut reopened = File::open(path.clone()).unwrap();
+        assert_eq!(reopened.prefs.output.device(), "wasapi:เพลง");
+        let mut app = AppState::new_mock(String::new(), false);
+        reopened.prefs.apply(&mut app);
+        assert_eq!(app.volume, 40);
+        assert!(app.mouse_enabled);
+        assert_eq!(app.settings[0].value, "amber");
+        assert_eq!(app.eq_bands[2].gain_db, -5);
+        let before = fs::read(&path).unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        reopened.prefs.volume = 15;
+        assert!(reopened.save().is_err());
+        drop(locked);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        for bad in [
+            "version=99",
+            "[broken",
+            "volume=101",
+            "[dsp]\npreamp_db=nan",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(File::open(path.clone()).is_err());
+            assert!(reopened.save().is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+        fs::write(
+            &path,
+            "[output]\nstrict=true\n[dsp]\npreset='Bad'\n[presets]\nBad=[]",
+        )
+        .unwrap();
+        let config = File::open(path).unwrap();
+        assert!(config.prefs.output.shared().is_err());
+        let mut app = AppState::new_mock(String::new(), false);
+        config.prefs.apply(&mut app);
+        assert_eq!(app.eq_preset, "Flat");
+        assert!(app.status_notice.is_some());
+    }
+
+    #[test]
     fn resolves_default_and_portable_paths() {
         let default_path = resolve_data_dir_with(
             DataDirMode::Default,

@@ -1829,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_worker_restores_duplicate_entries_paused_after_reopen() {
+    fn queue_worker_restores_duplicate_entries_paused_and_retraces_shuffle_after_reopen() {
         use crate::app::{
             events::{AppState, Effect, TransportStatus},
             queue::{Client, Edit, Repeat},
@@ -1854,18 +1854,43 @@ mod tests {
                 };
                 wait(&mut app);
                 if seed {
-                    for edit in [Edit::Start(42), Edit::Append(42), Edit::Repeat(Repeat::All)] {
+                    for edit in [
+                        Edit::Start(42),
+                        Edit::Append(42),
+                        Edit::Repeat(Repeat::All),
+                        Edit::Shuffle,
+                        Edit::Shuffle,
+                    ] {
                         app.request_queue(edit);
                         wait(&mut app);
                     }
-                    assert_eq!(effects, [Effect::LoadTrack(42)]);
+                    app.queue_step(false, None);
+                    wait(&mut app);
+                    assert_eq!(app.playing_id, Some(app.queue[1].id));
+                    app.queue_step(true, None);
+                    wait(&mut app);
+                    assert_eq!(
+                        effects,
+                        [
+                            Effect::LoadTrack(42),
+                            Effect::Advance(Some(42)),
+                            Effect::LoadTrack(42)
+                        ]
+                    );
                 } else {
-                    assert_eq!(effects, [Effect::LoadPaused(42)]);
                     assert_eq!(app.transport, TransportStatus::Paused);
+                    assert_eq!(app.playing_id, Some(app.queue[0].id));
+                    app.queue_step(false, None);
+                    wait(&mut app);
+                    assert_eq!(app.playing_id, Some(app.queue[1].id));
+                    assert_eq!(
+                        effects,
+                        [Effect::LoadPaused(42, 0), Effect::Advance(Some(42))]
+                    );
                 }
                 assert_eq!(app.queue.len(), 2);
                 assert_eq!(app.queue_state.repeat, Repeat::All);
-                assert_eq!(app.playing_id, Some(app.queue[0].id));
+                assert_eq!(app.queue_state.shuffle.label(), "smart");
                 [app.queue[0].id, app.queue[1].id]
             })
         };
@@ -1873,7 +1898,10 @@ mod tests {
         writer
             .execute_sync(WritePriority::Interactive, |tx| {
                 tx.execute_batch(
-                    "INSERT INTO tracks(id,title,title_key) VALUES(42,'Orbit','orbit');",
+                    "INSERT INTO tracks(id,title,title_key) VALUES(42,'Orbit','orbit');
+                     INSERT INTO roots VALUES(1,x'01',NULL,'Music','online');
+                     INSERT INTO locations(track_id,root_id,rel,parent,size,mtime_ticks,seen_gen,state)
+                     VALUES(42,1,x'02',x'',1,0,1,'present');",
                 )
             })
             .unwrap();
@@ -1898,6 +1926,8 @@ mod tests {
                     tx.execute_batch(
                         "INSERT INTO tracks(id,title,title_key) VALUES(1,'Night','night');
                      INSERT INTO search_docs VALUES(1,'Night เพลงกลางคืน');
+                     INSERT INTO queue_entries VALUES(1,1,0),(2,1,1);
+                     UPDATE session SET entry_id=2,position_ms=4312,revision=9;
                      INSERT INTO playlists(id,name) VALUES(1,'Keep');
                      INSERT INTO playlist_tracks VALUES(1,1,1,0),(2,1,1,1);
                      INSERT INTO history VALUES(1,zeroblob(16),1,1,123,'completed');",
@@ -1905,10 +1935,15 @@ mod tests {
                 })
                 .unwrap();
             if mode == "mid" {
-                writer.execute_sync(WritePriority::Background, |tx| {
-                    tx.execute_batch("DELETE FROM history; DELETE FROM playlist_tracks; DELETE FROM search_docs;")?;
-                    std::process::exit(71);
-                }).unwrap();
+                writer
+                    .execute_sync(WritePriority::Background, |tx| {
+                        tx.execute_batch(
+                            "UPDATE session SET entry_id=1,position_ms=0,revision=10;
+                        DELETE FROM history; DELETE FROM playlist_tracks; DELETE FROM search_docs;",
+                        )?;
+                        std::process::exit(71);
+                    })
+                    .unwrap();
             }
             std::process::exit(72);
         }
@@ -1944,6 +1979,12 @@ mod tests {
                     .unwrap()
             };
             assert_eq!(scalar("SELECT heard_ms FROM history"), 123);
+            assert_eq!(
+                scalar(
+                    "SELECT count(*) FROM session WHERE entry_id=2 AND position_ms=4312 AND revision=9"
+                ),
+                1
+            );
             assert_eq!(
                 scalar("SELECT count(*) FROM playlist_tracks JOIN tracks ON tracks.id=track_id"),
                 2
@@ -2291,6 +2332,7 @@ mod tests {
         // 3. Simulated SQLITE_FULL (disk-full) error before commit.
         let disk_full_err = writer
             .execute_sync(WritePriority::Interactive, |tx| {
+                tx.execute("UPDATE session SET position_ms=9999", [])?;
                 tx.execute("DELETE FROM history", [])?;
                 Err(rusqlite::Error::SqliteFailure(
                     ffi::Error::new(ffi::SQLITE_FULL),
@@ -2358,6 +2400,10 @@ mod tests {
         );
 
         let reader = Catalog::open_reader(&db_path).expect("verify surviving history");
+        let position: i64 = reader
+            .query_row("SELECT position_ms FROM session", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(position, 0);
         let fav_count: i64 = reader
             .query_row("SELECT count(*) FROM favorites", [], |r| r.get(0))
             .expect("count favorites");

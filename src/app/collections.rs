@@ -34,11 +34,50 @@ pub(crate) struct Collections {
     pub favorites: Vec<Entry>,
 }
 
+pub(super) enum Update {
+    All(Collections),
+    Favorites(Vec<Entry>),
+    Playlist(Playlist),
+    Deleted(i64),
+}
+
 impl Collections {
-    pub fn load(tx: &Transaction<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn merge(&mut self, update: Update) {
+        match update {
+            Update::All(all) => *self = all,
+            Update::Favorites(entries) => self.favorites = entries,
+            Update::Deleted(id) => self.lists.retain(|p| p.key.0 != id),
+            Update::Playlist(list) => {
+                if let Some(old) = self.lists.iter_mut().find(|p| p.key.0 == list.key.0) {
+                    *old = list;
+                } else {
+                    self.lists.push(list);
+                    self.lists.sort_by_key(|p| p.key.0);
+                }
+            }
+        }
+    }
+}
+
+impl Update {
+    pub(super) fn load(
+        tx: &Transaction<'_>,
+        change: Option<&Change>,
+    ) -> rusqlite::Result<Option<Self>> {
+        use Change::*;
+        let id = match change {
+            Some(Favorite(..)) => return Ok(Some(Self::Favorites(favorites(tx)?))),
+            Some(Delete(key)) => return Ok(Some(Self::Deleted(key.0))),
+            Some(Enqueue(_)) => return Ok(None),
+            Some(Create(_)) => Some(tx.last_insert_rowid()),
+            Some(Rename(k, _) | Add(k, _) | Move(k, ..) | Remove(k, _)) => Some(k.0),
+            None => None,
+        };
         let mut lists = tx
-            .prepare("SELECT id,revision,name FROM playlists ORDER BY rowid")?
-            .query_map([], |r| {
+            .prepare(
+                "SELECT id,revision,name FROM playlists WHERE ?1 IS NULL OR id=?1 ORDER BY rowid",
+            )?
+            .query_map([id], |r| {
                 Ok(Playlist {
                     key: Key(r.get(0)?, r.get(1)?),
                     name: r.get(2)?,
@@ -61,23 +100,33 @@ impl Collections {
                 })?
                 .collect::<rusqlite::Result<_>>()?;
         }
-        let favorites = tx
-            .prepare(
-                "SELECT t.id,t.title,strftime('%Y-%m-%d',f.added_ms/1000,'unixepoch','localtime')
-             FROM favorites f JOIN tracks t ON t.id=f.track_id ORDER BY added_ms DESC,t.id",
-            )?
-            .query_map([], |r| {
-                let title: String = r.get(1)?;
-                let added = r.get::<_, Option<String>>(2)?.unwrap_or_default();
-                Ok(Entry {
-                    id: r.get(0)?,
-                    track: r.get(0)?,
-                    title: format!("{title}   {added}"),
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(Self { lists, favorites })
+        if id.is_some() {
+            return Ok(Some(Self::Playlist(
+                lists.pop().ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+            )));
+        }
+        Ok(Some(Self::All(Collections {
+            lists,
+            favorites: favorites(tx)?,
+        })))
     }
+}
+
+fn favorites(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Entry>> {
+    tx.prepare(
+        "SELECT t.id,t.title,strftime('%Y-%m-%d',f.added_ms/1000,'unixepoch','localtime')
+             FROM favorites f JOIN tracks t ON t.id=f.track_id ORDER BY added_ms DESC,t.id",
+    )?
+    .query_map([], |r| {
+        let title: String = r.get(1)?;
+        let added = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+        Ok(Entry {
+            id: r.get(0)?,
+            track: r.get(0)?,
+            title: format!("{title}   {added}"),
+        })
+    })?
+    .collect()
 }
 
 impl Change {

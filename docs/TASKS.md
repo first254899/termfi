@@ -152,7 +152,7 @@ Take one task at a time. Paths below are relative to the repository; braces enum
 
 ### TF-03.5 · Monitor and rebuild
 
-Implementation and independent review completed on 2026-12-15. [Automated and native local checks passed](PROGRESS.md#tf-035-verification-2026-12-15). The physical removable-root smoke remains open.
+Implementation and independent review completed on 2026-12-15. [Automated and native local checks passed](PROGRESS.md#tf-035-verification-2026-12-15). The project owner permanently waived the physical removable-root smoke on 2026-12-18. Do not schedule it or claim physical verification.
 
 - **Objective.** Monitor and rebuild.
 - **Dependencies.** TF-03.3, TF-03.4.
@@ -160,7 +160,7 @@ Implementation and independent review completed on 2026-12-15. [Automated and na
 - **Implementation.** Debounce Notify hints, coalesce overflow, revalidate volume, reconnect, detach and rebuild derived data.
 - **Expected behavior.** Watch loss recovers through generation scan.
 - **Edge cases.** Drive letter reuse, event storm, interrupted rebuild.
-- **Required tests.** Synthetic hints and native removable-root smoke.
+- **Required tests.** Synthetic hints, simulated disconnect and path reuse, and native local watcher checks.
 - **Acceptance criteria.** Reconciliation converges and rebuilding retains user rows.
 - **Definition of done.** Meet the shared gate and attach the monitor and rebuild test results to this task's handoff.
 

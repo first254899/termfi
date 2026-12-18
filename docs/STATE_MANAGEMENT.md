@@ -45,6 +45,23 @@ A terminal guard restores cursor, raw mode, alternate screen and mouse on normal
 
 ### Configuration example
 
+In Settings, press Enter on Theme or Mouse to change it. The built-in themes
+are `terminal` and `amber`. To add a theme, set `theme = "ocean"` and define
+`[themes.ocean]` with colors such as `accent = [23, 42, 99]`. The keys are
+`text`, `background`, `accent`, `selected`, `subdued` and `error`. Each accepts
+an RGB triple or `"terminal"`.
+
+The player reads the old `shared-output.txt` pin if no `config.toml` exists.
+The next settings save writes TOML. The previous file stays in
+`config.toml.bak`. If the current file is invalid or newer, the terminal
+player uses the backup or defaults and leaves the original untouched.
+Repair the file and restart to enable saves. Strict and exclusive routes
+cannot play through the shared backend. EQ settings persist for the later DSP phase.
+
+Quit to restore the current track paused on the next launch. Stop clears
+the active entry and position. A crash can lose playback since the last
+committed checkpoint.
+
 ```toml
 version = 1
 theme = "terminal"

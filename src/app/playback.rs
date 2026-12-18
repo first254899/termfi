@@ -1,10 +1,8 @@
 use super::events::{AppState, Effect, Event, MockDevice, Route, TransportStatus, reduce};
 use super::history::{Recorder, Updates};
+use super::session::Session;
 use crate::{
-    audio::{
-        Playback,
-        shared::{Endpoint, saved_device},
-    },
+    audio::{Playback, shared::Endpoint},
     db::Catalog,
     devices,
     library::{identity, scan},
@@ -75,6 +73,7 @@ fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::err
 
 #[derive(Default)]
 struct Intent {
+    resume_ms: u64,
     id: Option<i64>,
     paused: bool,
     frame: u64,
@@ -87,10 +86,15 @@ struct Intent {
 impl Intent {
     fn command(&mut self, effect: &Effect) {
         match effect {
-            Effect::LoadTrack(id) | Effect::LoadPaused(id) => {
+            Effect::LoadTrack(id) | Effect::LoadPaused(id, _) => {
                 *self = Self {
                     id: Some(*id),
-                    paused: matches!(effect, Effect::LoadPaused(_)),
+                    paused: matches!(effect, Effect::LoadPaused(..)),
+                    resume_ms: if let Effect::LoadPaused(_, ms) = effect {
+                        *ms
+                    } else {
+                        0
+                    },
                     ..Self::default()
                 }
             }
@@ -109,6 +113,12 @@ impl Intent {
             }
             _ => {}
         }
+    }
+
+    fn position_ms(&self) -> Option<i64> {
+        (self.id.is_some() && self.rate > 0).then(|| {
+            (self.frame as u128 * 1000 / u128::from(self.rate)).min(i64::MAX as u128) as i64
+        })
     }
 
     fn lost(&mut self, now: Instant) {
@@ -146,7 +156,6 @@ struct Snapshot {
     artist: String,
     album: String,
     notice: Option<String>,
-    ended: Option<bool>,
 }
 
 #[derive(Default)]
@@ -156,9 +165,13 @@ struct Link {
     stop: AtomicU64,
     volume: AtomicU8,
     snapshot: Mutex<Option<Snapshot>>,
+    // Progress is replaceable. Completion survives seeks, pauses and device changes.
+    ended: Mutex<Option<(u64, bool)>>,
+    replacement: AtomicU64,
 }
 
 pub struct Client {
+    session: Option<Arc<Session>>,
     send: mpsc::SyncSender<(u64, Effect)>,
     link: Arc<Link>,
     devices: mpsc::Receiver<Vec<MockDevice>>,
@@ -187,14 +200,15 @@ impl Client {
         state.transport = TransportStatus::Idle;
         state.position_sec = 0;
         state.duration_sec = 0;
-        state.volume = 50;
+        let session = Arc::new(Session::start(scope, writer, path, state));
         let (send, receive) = mpsc::sync_channel(16);
         let link = Arc::new(Link::default());
         link.volume.store(state.volume, Release);
         let worker = link.clone();
         let path = path.to_owned();
         let recorder = Recorder::start(scope, writer, link.recent.clone());
-        scope.spawn(move || run(&path, receive, &worker, recorder));
+        let saves = session.clone();
+        scope.spawn(move || run(&path, receive, &worker, recorder, &saves));
         let (publish, devices) = mpsc::sync_channel(1);
         scope.spawn(move || {
             loop {
@@ -206,6 +220,7 @@ impl Client {
             }
         });
         Self {
+            session: Some(session),
             send,
             link,
             devices,
@@ -273,11 +288,25 @@ impl Client {
             state.active_device = s.endpoint;
             state.signal = s.signal;
             state.dirty = true;
-            if let Some(failed) = s.ended {
-                reduce(state, Event::TrackEnded { failed }, effects);
-            }
             if let Some(message) = s.notice {
                 state.status_notice = Some(message);
+            }
+        }
+        if let Some((generation, failed)) = self.link.ended.lock().unwrap().take()
+            && generation >= self.link.replacement.load(Acquire)
+            && !effects.iter().any(replaces_track)
+        {
+            reduce(state, Event::TrackEnded { failed }, effects);
+        }
+        if let Some(session) = &self.session {
+            session.poll(
+                state,
+                effects
+                    .iter()
+                    .any(|e| matches!(e, Effect::SaveConfig | Effect::SetVolume(_))),
+            );
+            if !effects.iter().any(is_control) {
+                session.target(state, self.link.generation.load(Acquire));
             }
         }
         for effect in effects.iter() {
@@ -285,16 +314,19 @@ impl Client {
                 self.link.volume.store(*v, Release);
             } else if is_control(effect) {
                 let generation = self.link.generation.load(Acquire) + 1;
+                if replaces_track(effect) {
+                    self.link.replacement.store(generation, Release);
+                }
                 if matches!(effect, Effect::Stop) {
                     self.link.stop.store(generation, Release);
                 } else if let Err(error) = self.send.try_send((generation, effect.clone())) {
-                    if matches!(
-                        effect,
-                        Effect::LoadTrack(_) | Effect::LoadPaused(_) | Effect::Advance(_)
-                    ) {
+                    if replaces_track(effect) {
                         self.link.stop.store(generation, Release);
                         self.link.generation.store(generation, Release);
                         state.clear_playback();
+                        if let Some(session) = &self.session {
+                            session.target(state, generation);
+                        }
                     }
                     state.status_notice = Some(
                         match error {
@@ -306,32 +338,41 @@ impl Client {
                     state.dirty = true;
                     continue;
                 }
+                if let Some(session) = &self.session {
+                    session.target(state, generation);
+                }
                 self.link.generation.store(generation, Release);
             }
         }
     }
 }
 
-fn is_control(effect: &Effect) -> bool {
+fn replaces_track(effect: &Effect) -> bool {
     matches!(
         effect,
-        Effect::LoadTrack(_)
-            | Effect::Advance(_)
-            | Effect::LoadPaused(_)
-            | Effect::Stop
-            | Effect::TogglePlayback
-            | Effect::SeekDeltaSec(_)
-            | Effect::SelectDevice { .. }
+        Effect::LoadTrack(_) | Effect::LoadPaused(..) | Effect::Advance(_) | Effect::Stop
     )
 }
 
-fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut history: Recorder) {
-    let pin = path.with_file_name("shared-output.txt");
+fn is_control(effect: &Effect) -> bool {
+    replaces_track(effect)
+        || matches!(
+            effect,
+            Effect::TogglePlayback | Effect::SeekDeltaSec(_) | Effect::SelectDevice { .. }
+        )
+}
+
+fn run(
+    path: &Path,
+    receive: mpsc::Receiver<(u64, Effect)>,
+    link: &Link,
+    mut history: Recorder,
+    saves: &Session,
+) {
+    let mut checkpoint_ms = 0;
+    let mut save_cursor = false;
     let mut notice = None;
-    let mut device = saved_device(&pin).unwrap_or_else(|e| {
-        notice = Some(e.to_string());
-        String::new()
-    });
+    let mut device = saves.device.clone();
     let mut endpoint = device.clone();
     let mut signal = String::new();
     let mut intent = Intent::default();
@@ -372,12 +413,16 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 }
             };
             generation = seq;
+            save_cursor = matches!(
+                command,
+                Effect::SeekDeltaSec(_) | Effect::TogglePlayback | Effect::SelectDevice { .. }
+            );
             let command = match command {
                 Effect::Advance(id) => {
                     history.save("next");
                     id.map_or(Effect::Stop, Effect::LoadTrack)
                 }
-                Effect::Stop | Effect::LoadTrack(_) | Effect::LoadPaused(_) => {
+                Effect::Stop | Effect::LoadTrack(_) | Effect::LoadPaused(..) => {
                     history.save(if command == Effect::Stop {
                         "stopped"
                     } else {
@@ -388,7 +433,8 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 _ => command,
             };
             match &command {
-                Effect::LoadTrack(_) | Effect::LoadPaused(_) | Effect::Stop => {
+                Effect::LoadTrack(_) | Effect::LoadPaused(..) | Effect::Stop => {
+                    checkpoint_ms = 0;
                     pending_seek = 0;
                     signal.clear();
                     track = None;
@@ -407,11 +453,24 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 _ => {}
             }
             intent.command(&command);
+            if saves.blocked && intent.id.is_some() {
+                if !intent.paused {
+                    notice =
+                        Some("Playback disabled. Check output preferences and restart.".into());
+                }
+                intent.paused = true;
+                previous = None;
+            }
             dirty = true;
             continue;
         }
         let cancelled = || generation != link.generation.load(Acquire);
         let open = |id: &str, origin| {
+            if saves.blocked {
+                return Err(io::Error::other(
+                    "Configured output prohibits shared playback",
+                ));
+            }
             Endpoint::open(
                 devices::select(id)?,
                 0,
@@ -421,7 +480,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
         };
         if let Some(id) = pending_device.take() {
             match open(&id, 0).and_then(|ep| {
-                ep.save(&pin, &id)?;
+                saves.pin(id.clone(), ep.name.clone())?;
                 Ok(ep.description)
             }) {
                 Ok(label) => {
@@ -448,6 +507,11 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 Ok(t) => {
                     intent.rate = t.rate;
                     intent.duration_ms = t.duration_ms;
+                    intent.frame = intent
+                        .resume_ms
+                        .saturating_mul(u64::from(t.rate))
+                        .div_ceil(1000);
+                    intent.resume_ms = 0;
                     if pending_seek != 0 {
                         intent.command(&Effect::SeekDeltaSec(pending_seek));
                         pending_seek = 0;
@@ -455,7 +519,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                     track = Some(t);
                 }
                 Err(e) if intent.paused => {
-                    notice = Some(format!("Paused track unavailable: {e}"));
+                    notice = Some(format!("Paused track unavailable: {e}. Press n to skip."));
                 }
                 Err(e) => {
                     notice = Some(format!("Skipping track: {e}"));
@@ -466,6 +530,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
         }
         let now = Instant::now();
         if let Some(t) = &track
+            && !saves.blocked
             && player.is_none()
             && intent.retry.is_none_or(|deadline| now >= deadline)
             && (!intent.paused || intent.retry.is_some() || now >= check || previous.is_some())
@@ -536,7 +601,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
             }
             match result {
                 Ok(false) => {}
-                _ if cancelled() => continue,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted && cancelled() => continue,
                 Ok(true) => {
                     player = None;
                     track = None;
@@ -546,6 +611,7 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 }
                 Err(e) => {
                     if active.lost() || e.kind() == io::ErrorKind::TimedOut {
+                        save_cursor = true;
                         history.save("open");
                         intent.lost(Instant::now());
                         notice = Some(format!("Output lost: {e}. Retrying…"));
@@ -560,15 +626,25 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 }
             }
         }
-        if let Some(failed) = ended {
+        if previous.is_none()
+            && let Some(ms) = intent.position_ms()
+            && (save_cursor || (player.is_some() && ms.saturating_sub(checkpoint_ms) >= 5000))
+        {
+            saves.cursor(generation, ms, false);
+            save_cursor = false;
+            checkpoint_ms = ms;
+        }
+        if let Some(failed) = ended.take() {
             history.save(if failed { "error" } else { "ended" });
+            *link.ended.lock().unwrap() = Some((generation, failed));
         }
         if dirty || (player.is_some() && Instant::now() >= publish) {
             let rate = u64::from(intent.rate.max(1));
             let snapshot = Snapshot {
                 generation,
                 status: intent.status(),
-                seconds: (intent.frame / rate).min(u32::MAX as u64) as u32,
+                seconds: (intent.position_ms().unwrap_or(intent.resume_ms as i64) / 1000)
+                    .min(u32::MAX as i64) as u32,
                 restart: intent.frame > 3 * rate,
                 duration: intent.duration_ms.div_ceil(1000).min(u32::MAX as u64) as u32,
                 device: device.clone(),
@@ -577,7 +653,6 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
                 artist: track.as_ref().map(|t| t.artist.clone()).unwrap_or_default(),
                 album: track.as_ref().map(|t| t.album.clone()).unwrap_or_default(),
                 notice: notice.take(),
-                ended: ended.take(),
             };
             *link.snapshot.lock().unwrap() = Some(snapshot);
             dirty = false;
@@ -587,6 +662,11 @@ fn run(path: &Path, receive: mpsc::Receiver<(u64, Effect)>, link: &Link, mut his
             thread::sleep(Duration::from_millis(15));
         }
     }
+    if previous.is_none()
+        && let Some(ms) = intent.position_ms()
+    {
+        saves.cursor(generation, ms, true);
+    }
     history.save("exit");
 }
 
@@ -595,10 +675,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_survives_controls_but_never_replaces_a_new_track() {
+        let (send, _receive) = mpsc::sync_channel(4);
+        let (_, devices) = mpsc::sync_channel(1);
+        let client = Client {
+            session: None,
+            send,
+            devices,
+            link: Arc::default(),
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.playing_id = Some(app.queue[0].id);
+        *client.link.ended.lock().unwrap() = Some((0, false));
+        client.poll(&mut app, &mut vec![Effect::TogglePlayback]);
+        assert!(app.queue_state.pending.take().is_some());
+        client.poll(&mut app, &mut vec![Effect::LoadTrack(9)]);
+        *client.link.ended.lock().unwrap() = Some((1, true));
+        client.poll(&mut app, &mut vec![]);
+        assert!(app.queue_state.pending.is_none());
+        *client.link.ended.lock().unwrap() = Some((2, true));
+        client.poll(&mut app, &mut vec![Effect::SeekDeltaSec(5)]);
+        assert!(app.queue_state.pending.take().is_some());
+        client.poll(&mut app, &mut vec![]);
+        assert!(app.queue_state.pending.is_none());
+    }
+
+    #[test]
     fn saturated_commands_cannot_block_stop() {
         let (send, receive) = mpsc::sync_channel(1);
         let (_, devices) = mpsc::sync_channel(1);
         let client = Client {
+            session: None,
             send,
             devices,
             link: Arc::default(),

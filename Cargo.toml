@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
 cpal = { version = "0.18.2", default-features = false }
 rubato = { version = "0.16.2", default-features = false }
 crc32fast = "1.5.6"

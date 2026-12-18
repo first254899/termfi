@@ -271,6 +271,16 @@ where
         }
         if let Some(audio) = workers.2 {
             audio.poll(state, collected_effects);
+            if TERMINAL_ACTIVE.load(Ordering::SeqCst)
+                && state.mouse_enabled != MOUSE_CAPTURE_ACTIVE.load(Ordering::SeqCst)
+            {
+                if state.mouse_enabled {
+                    execute!(io::stdout(), EnableMouseCapture)?;
+                } else {
+                    execute!(io::stdout(), DisableMouseCapture)?;
+                }
+                MOUSE_CAPTURE_ACTIVE.store(state.mouse_enabled, Ordering::SeqCst);
+            }
         }
         if let Some(worker) = workers.0 {
             worker.poll(state, collected_effects);
@@ -382,7 +392,7 @@ pub fn run_interactive_shell(
         };
         let audio = crate::app::playback::Client::start(scope, path, &mut state, writer);
         let mut queue = crate::app::queue::Client::start(scope, writer, &mut state);
-        let mut guard = TerminalGuard::enter(mouse_enabled)?;
+        let mut guard = TerminalGuard::enter(state.mouse_enabled)?;
         drive(
             guard.terminal_mut(),
             &mut events,
@@ -570,6 +580,37 @@ mod tests {
     }
 
     #[test]
+    fn session_theme_keyboard_and_custom_palette() {
+        use crate::app::{events::RouteFrame, preferences::Preferences};
+        use ratatui::style::Color;
+        let prefs: Preferences = toml::from_str(
+            "theme='ocean'\n[themes.ocean]\naccent=[23,42,99]\nbackground='terminal'",
+        )
+        .unwrap();
+        let mut state = AppState::new_mock(String::new(), false);
+        state.live_browse = true;
+        state.route_stack = vec![RouteFrame::top_level(Route::Settings)];
+        state.focus = FocusPane::Content;
+        prefs.apply(&mut state);
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal.draw(|f| render_app(&state, f)).unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|c| c.fg == Color::Rgb(23, 42, 99))
+        );
+        let event =
+            translate_event(press(KeyCode::Enter), Route::Settings, false, false, false).unwrap();
+        let mut effects = vec![];
+        reduce(&mut state, event, &mut effects);
+        assert_eq!(state.settings[0].value, "terminal");
+        assert_eq!(effects, [Effect::SaveConfig]);
+    }
+
+    #[test]
     fn live_queue_shows_pending_edit_and_maps_shortcuts() {
         use crate::app::{
             events::RouteFrame,
@@ -583,6 +624,7 @@ mod tests {
         for (key, edit) in [
             ('e', Edit::Append(1)),
             ('r', Edit::Repeat(Repeat::All)),
+            ('s', Edit::Shuffle),
             ('J', Edit::Swap(1, 2)),
         ] {
             let event =

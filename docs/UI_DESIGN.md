@@ -145,6 +145,12 @@ Show actual source and negotiated output, processing flags, queue position and m
 
 Moves and deletes address entry IDs. Show pending commit and recover from revision conflicts.
 
+Press `s` in Queue to cycle through off, random and smart shuffle. The header
+shows the saved mode. Press `r` to change repeat. Smart shuffle ranks the next
+32 eligible entries and favors tracks, artists and albums you have not heard
+recently. It uses play counts to break ties before falling back to shuffle order.
+New entries join the next cycle. Previous and Next retrace shuffle history.
+
 ### Playlists
 
 ```text

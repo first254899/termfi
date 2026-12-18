@@ -303,6 +303,7 @@ pub enum Action {
     TogglePlayPause,
     Enqueue,
     CycleRepeat,
+    CycleShuffle,
     Stop,
     NextTrack,
     PrevTrack,
@@ -362,7 +363,7 @@ pub enum Effect {
     TogglePlayback,
     LoadTrack(i64),
     Advance(Option<i64>),
-    LoadPaused(i64),
+    LoadPaused(i64, u64),
     Stop,
     NextTrack,
     PrevTrack,
@@ -707,6 +708,8 @@ pub struct AppState {
     pub help_filter: String,
     pub help_editing: bool,
     pub eq_preset: String,
+    pub(crate) themes: std::collections::BTreeMap<String, super::preferences::Palette>,
+    pub eq_presets: std::collections::BTreeMap<String, Vec<MockEqBand>>,
     pub scan_active: bool,
     pub status_notice: Option<String>,
     pub next_request_id: u64,
@@ -849,6 +852,8 @@ impl AppState {
             help_filter: String::new(),
             help_editing: false,
             eq_preset: "Flat".to_string(),
+            themes: Default::default(),
+            eq_presets: Default::default(),
             scan_active: false,
             status_notice: None,
             next_request_id: 1,
@@ -1029,6 +1034,19 @@ impl AppState {
         }
     }
 
+    pub fn routes(&self) -> impl Iterator<Item = Route> + use<> {
+        let live = self.live_browse;
+        Route::ALL
+            .into_iter()
+            .filter(move |r| !live || !matches!(r, Route::Equalizer | Route::Spectrum))
+    }
+
+    pub fn nav_index(&self) -> usize {
+        self.routes()
+            .position(|r| r.index() == self.nav_selected)
+            .unwrap_or(0)
+    }
+
     pub fn current_frame(&self) -> &RouteFrame {
         self.route_stack
             .last()
@@ -1087,6 +1105,14 @@ impl AppState {
         let q = self.help_filter.trim().to_lowercase();
         let mut bindings = live_key_bindings(context_route, context_ctx);
         if self.live_browse {
+            bindings.retain(|b| b.keys != "a");
+            if context_route == Route::Library {
+                bindings.push(KeyBinding {
+                    keys: "a",
+                    description: "Add library root",
+                    scope: "Library",
+                });
+            }
             if context_route == Route::Playlists {
                 bindings.push(KeyBinding {
                     keys: "E",
@@ -1112,6 +1138,11 @@ impl AppState {
                 });
             }
             if context_route == Route::Queue {
+                bindings.push(KeyBinding {
+                    keys: "s",
+                    description: "Shuffle off / random / smart",
+                    scope: "Queue",
+                });
                 bindings.push(KeyBinding {
                     keys: "r",
                     description: "Repeat off / all / one",
@@ -1759,6 +1790,9 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
         }
         Action::Stop if state.live_browse => state.queue_stop(effects),
         Action::Stop => state.stop_playback(effects),
+        Action::CycleShuffle if state.live_browse && state.current_route() == Route::Queue => {
+            state.request_queue(Edit::Shuffle);
+        }
         Action::CycleRepeat if state.live_browse && state.current_route() == Route::Queue => {
             state.request_queue(Edit::Repeat(state.queue_state.repeat.next()));
         }
@@ -1853,6 +1887,8 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 });
                 state.dirty = true;
             }
+        }
+        Action::OpenContextMenu if state.live_browse && state.current_route() != Route::Library => {
         }
         Action::OpenContextMenu => {
             let prior_focus = state.focus;
@@ -2137,6 +2173,20 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.dirty = true;
             }
         }
+        Action::CyclePresets if state.live_browse && state.current_route() == Route::Equalizer => {
+            if let Some((name, bands)) = state
+                .eq_presets
+                .iter()
+                .skip_while(|(name, _)| **name != state.eq_preset)
+                .nth(1)
+                .or_else(|| state.eq_presets.first_key_value())
+            {
+                state.eq_preset.clone_from(name);
+                state.eq_bands.clone_from(bands);
+                effects.push(Effect::SaveConfig);
+                state.dirty = true;
+            }
+        }
         Action::CyclePresets if state.current_route() == Route::Equalizer => {
             state.eq_preset = match state.eq_preset.as_str() {
                 "Flat" => "Warm".to_string(),
@@ -2254,6 +2304,12 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
                             && let Some(band) = state.eq_bands.get_mut(band_index)
                         {
                             band.gain_db = db.clamp(-12, 12);
+                            if state.live_browse {
+                                state.eq_preset = "Custom".into();
+                                state
+                                    .eq_presets
+                                    .insert(state.eq_preset.clone(), state.eq_bands.clone());
+                            }
                             effects.push(Effect::SaveConfig);
                         }
                     }
@@ -2269,10 +2325,12 @@ fn reduce_modal_action(state: &mut AppState, action: Action, effects: &mut Vec<E
 fn move_selection(state: &mut AppState, delta: isize, effects: &mut Vec<Effect>) {
     match state.focus {
         FocusPane::Nav => {
-            let max = Route::ALL.len() - 1;
-            let next = (state.nav_selected as isize + delta).clamp(0, max as isize) as usize;
-            if next != state.nav_selected {
-                state.switch_top_level_route(Route::ALL[next], effects);
+            let max = state.routes().count() - 1;
+            let next = state.nav_index().saturating_add_signed(delta).min(max);
+            if let Some(route) = state.routes().nth(next)
+                && route != state.current_route()
+            {
+                state.switch_top_level_route(route, effects);
             }
         }
         FocusPane::Content => {
@@ -2611,6 +2669,20 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
                 });
                 state.dirty = true;
             }
+        }
+        (Route::Settings, _) if frame.selected == 0 && state.live_browse => {
+            let theme = &mut state.settings[0].value;
+            if let Some(next) = state
+                .themes
+                .keys()
+                .skip_while(|k| *k != theme)
+                .nth(1)
+                .or_else(|| state.themes.keys().next())
+            {
+                theme.clone_from(next);
+            }
+            effects.push(Effect::SaveConfig);
+            state.dirty = true;
         }
         (Route::Settings, _) if frame.selected == 1 => {
             state.mouse_enabled = !state.mouse_enabled;
