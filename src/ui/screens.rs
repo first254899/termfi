@@ -831,7 +831,7 @@ fn build_route_rows(
                 rows,
                 Some(
                     if state.live_browse {
-                        "Enter: change theme or mouse"
+                        "Enter: change selected setting"
                     } else {
                         "Enter: toggle setting"
                     }

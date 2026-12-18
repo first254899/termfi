@@ -7,13 +7,89 @@ use symphonia::core::audio::{Channels, Position, sample::SampleFormat};
 
 const CHUNK: usize = 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ReplayGain {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplayTags {
+    pub track: Option<f64>,
+    pub track_peak: Option<f64>,
+    pub album: Option<f64>,
+    pub album_peak: Option<f64>,
+}
+
+impl ReplayTags {
+    pub(crate) fn multiplier(self, mode: ReplayGain, preamp: f64) -> f32 {
+        let pair = |gain: Option<f64>, peak| gain.filter(|db| db.is_finite()).map(|db| (db, peak));
+        let track = pair(self.track, self.track_peak);
+        let selected = match mode {
+            ReplayGain::Off => None,
+            ReplayGain::Track => track,
+            ReplayGain::Album => pair(self.album, self.album_peak).or(track),
+        };
+        let Some((db, peak)) = selected else {
+            return 1.0;
+        };
+        let mut gain = 10f64.powf((db + preamp) / 20.);
+        if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.) {
+            gain = gain.min(p.recip());
+        }
+        let gain = gain as f32;
+        if gain.is_finite() && gain > 0. {
+            gain
+        } else {
+            1.
+        }
+    }
+}
+
+struct Ramp {
+    value: f32,
+    target: f32,
+    left: u32,
+}
+
+impl Ramp {
+    fn new(value: f32) -> Self {
+        Self {
+            value,
+            target: value,
+            left: 0,
+        }
+    }
+    fn set(&mut self, target: f32, rate: u32) {
+        if target != self.target {
+            self.target = target;
+            self.left = rate.div_ceil(100);
+        }
+    }
+    fn step(&mut self) -> f32 {
+        if self.left != 0 {
+            self.value += (self.target - self.value) / self.left as f32;
+            self.left -= 1;
+        }
+        self.value
+    }
+}
+
+fn volume_gain(volume: u8) -> f32 {
+    (f32::from(volume.min(100)) / 100.).powi(2)
+}
+
 pub(super) struct Dsp {
     input: Vec<Vec<f32>>,
     output: Vec<Vec<f32>>,
     resampler: Option<SincFixedIn<f32>>,
     source: u32,
     rate: u32,
-    gain: f32,
+    volume: Ramp,
+    replay: Ramp,
     frames: u64,
     pub emitted: u64,
     bytes: Vec<u8>,
@@ -52,7 +128,14 @@ fn sample(kind: SampleFormat, b: &[u8]) -> f32 {
 
 impl Dsp {
     pub(super) fn set_volume(&mut self, volume: u8) {
-        self.gain = f32::from(volume.min(100)) / 100.;
+        self.volume.set(volume_gain(volume), self.rate);
+    }
+    pub(super) fn set_replay(&mut self, gain: f32, boundary: bool) {
+        if boundary {
+            self.replay = Ramp::new(gain);
+        } else {
+            self.replay.set(gain, self.source);
+        }
     }
     pub fn new(format: &Format, rate: u32, channels: usize, volume: u8) -> io::Result<Self> {
         let source = format.rate;
@@ -93,7 +176,8 @@ impl Dsp {
             resampler,
             source,
             rate,
-            gain: volume as f32 / 100.,
+            volume: Ramp::new(volume_gain(volume)),
+            replay: Ramp::new(1.),
             frames: 0,
             emitted: 0,
             bytes: Vec::new(),
@@ -121,9 +205,15 @@ impl Dsp {
         let take = n.min(remaining as usize);
         self.bytes.clear();
         for i in 0..take {
+            let volume = self.volume.step();
             for plane in planes {
-                self.bytes
-                    .extend_from_slice(&(plane[i] * self.gain).clamp(-1., 1.).to_le_bytes());
+                let value = plane[i] * volume;
+                let value = if value.is_finite() {
+                    value.clamp(-1., 1.)
+                } else {
+                    0.
+                };
+                self.bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
         for plane in &mut self.input {
@@ -149,9 +239,11 @@ impl Dsp {
             return Err(io::Error::other("Unaligned PCM"));
         }
         for frame in pcm.chunks_exact(width) {
+            let gain = self.replay.step();
             for (ch, plane) in self.input.iter_mut().enumerate() {
                 let offset = (ch % count) * size;
-                plane.push(sample(format.storage, &frame[offset..offset + size]));
+                let value = sample(format.storage, &frame[offset..offset + size]) * gain;
+                plane.push(if value.is_finite() { value } else { 0. });
             }
             self.frames += 1;
             if self.input[0].len() == CHUNK {
@@ -187,6 +279,94 @@ mod tests {
     }
 
     #[test]
+    fn replay_pairs_fallback_cap_and_invalid_values() {
+        use ReplayGain::*;
+        let tags = ReplayTags {
+            track: Some(6.),
+            track_peak: Some(0.8),
+            album: Some(-6.),
+            album_peak: Some(0.4),
+        };
+        assert_eq!(tags.multiplier(Off, 12.), 1.);
+        assert_eq!(tags.multiplier(Track, 0.), 1.25);
+        assert_eq!(tags.multiplier(Album, 6.), 1.);
+        assert_eq!(ReplayTags::default().multiplier(Album, 12.), 1.);
+        assert_eq!(
+            ReplayTags {
+                album: Some(f64::NAN),
+                ..tags
+            }
+            .multiplier(Album, 0.),
+            1.25
+        );
+        assert_eq!(
+            ReplayTags {
+                track: Some(f64::INFINITY),
+                ..tags
+            }
+            .multiplier(Track, 0.),
+            1.
+        );
+        for peak in [
+            None,
+            Some(-0.1),
+            Some(0.),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            let album = ReplayTags {
+                album: Some(6.),
+                album_peak: peak,
+                ..tags
+            };
+            assert!((album.multiplier(Album, 0.) - 1.9952623).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn replay_sine_amplitude_and_live_ramp() {
+        let format = mono(48000);
+        let pcm: Vec<_> = (0..4800)
+            .flat_map(|i| {
+                let tone = (std::f32::consts::TAU * i as f32 / 48.).sin();
+                ((tone * 8192.) as i16).to_le_bytes()
+            })
+            .collect();
+        for (gain, preamp, peak, expected) in [
+            (-9., 2., None, -7.),
+            (3., 3., Some(0.25), 6.),
+            (6., 6., Some(0.5), 20. * 2f32.log10()),
+        ] {
+            let tags = ReplayTags {
+                track: Some(gain),
+                track_peak: peak,
+                ..Default::default()
+            };
+            let mut dsp = Dsp::new(&format, 48000, 1, 100).unwrap();
+            dsp.set_replay(tags.multiplier(ReplayGain::Track, preamp), true);
+            let mut samples = vec![];
+            let mut send = |b: &[u8]| {
+                samples.extend(b.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)));
+                Ok(())
+            };
+            dsp.push(&format, &pcm, &mut send).unwrap();
+            dsp.finish(send).unwrap();
+            assert_eq!(samples.len(), 4800);
+            let rms = (samples.iter().map(|v| v * v).sum::<f32>() / 4800.).sqrt();
+            let measured = 20. * (rms * std::f32::consts::SQRT_2 / 0.25).log10();
+            eprintln!("requested {expected:.3} dB, measured {measured:.3} dB");
+            assert!((measured - expected).abs() < 0.1);
+        }
+        let mut ramp = Ramp::new(1.);
+        for i in 1..=480 {
+            ramp.set(0., 48000);
+            assert!((ramp.step() - (1. - i as f32 / 480.)).abs() < 1e-5);
+        }
+        assert_eq!(ramp.step(), 0.);
+        assert_eq!([0, 50, 100].map(volume_gain), [0., 0.25, 1.]);
+    }
+
+    #[test]
     fn rate_pitch_gain_and_tail_across_blocks() {
         for (source, rate) in [(44100, 48000), (48000, 44100), (48000, 48000)] {
             let format = mono(source);
@@ -210,7 +390,7 @@ mod tests {
             dsp.finish(send).unwrap();
             assert_eq!(output.len(), rate as usize / 10);
             for (i, value) in output.iter().enumerate().take(output.len() - 50).skip(50) {
-                let expected = tone(i as u32, rate) * 0.25;
+                let expected = tone(i as u32, rate) * 0.125;
                 assert!(
                     (value - expected).abs() < 0.025,
                     "{source}->{rate} at {i}: {value} vs {expected}"

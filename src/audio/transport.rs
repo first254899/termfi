@@ -1,4 +1,4 @@
-use super::{decode::Decoder, dsp::Dsp, shared::Endpoint};
+use super::{ReplayGain, ReplayTags, decode::Decoder, dsp::Dsp, shared::Endpoint};
 use super::{
     delivery::{self, Clock, Feed, Render},
     format::Format,
@@ -7,6 +7,8 @@ use std::io;
 use std::path::Path;
 
 pub(crate) struct Playback {
+    tags: ReplayTags,
+    new_source: bool,
     accounted: u64,
     base: u64,
     boundary: Option<u64>,
@@ -21,12 +23,18 @@ pub(crate) struct Playback {
 }
 
 struct Source {
+    tags: ReplayTags,
     decoder: Decoder,
     pcm: Vec<u8>,
 }
 
 impl Source {
-    fn stage(path: &Path, format: &Format, codec: &str) -> io::Result<Option<Self>> {
+    fn stage(
+        path: &Path,
+        format: &Format,
+        codec: &str,
+        tags: ReplayTags,
+    ) -> io::Result<Option<Self>> {
         let mut decoder = Decoder::open(path, None)?;
         let mut pcm = Vec::new();
         if decoder.name != codec
@@ -37,7 +45,7 @@ impl Source {
         {
             return Ok(None);
         }
-        Ok(Some(Self { decoder, pcm }))
+        Ok(Some(Self { decoder, pcm, tags }))
     }
 }
 
@@ -47,6 +55,7 @@ impl Playback {
         start: u64,
         endpoint: Endpoint,
         volume: u8,
+        tags: ReplayTags,
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
         let mut decoder = Decoder::open(path, None)?;
@@ -62,6 +71,8 @@ impl Playback {
         let dsp = Dsp::new(&format, endpoint.rate, endpoint.channels, volume)?;
         Ok(Self {
             accounted: start,
+            tags,
+            new_source: true,
             base: 0,
             boundary: None,
             staged: None,
@@ -88,8 +99,8 @@ impl Playback {
                 .is_some_and(|n| n - self.decoder.position() <= 2 * u64::from(self.rate()))
     }
 
-    pub(crate) fn stage(&mut self, path: &Path) -> bool {
-        self.staged = Source::stage(path, &self.format, self.decoder.name)
+    pub(crate) fn stage(&mut self, path: &Path, tags: ReplayTags) -> bool {
+        self.staged = Source::stage(path, &self.format, self.decoder.name, tags)
             .ok()
             .flatten();
         self.staged.is_some()
@@ -151,6 +162,7 @@ impl Playback {
     pub(crate) fn pump(
         &mut self,
         volume: u8,
+        (mode, preamp): (ReplayGain, f64),
         cancelled: &dyn Fn() -> bool,
         approve: impl FnOnce() -> bool,
     ) -> io::Result<bool> {
@@ -163,6 +175,9 @@ impl Playback {
         } else {
             self.dsp.set_volume(volume);
             self.dsp
+                .set_replay(self.tags.multiplier(mode, preamp), self.new_source);
+            self.new_source = false;
+            self.dsp
                 .push(&self.format, &self.pcm, |bytes| out.write(bytes, cancelled))?;
             match self.decoder.next_block(&mut self.pcm) {
                 Ok(Some(_)) => return Ok(false),
@@ -174,6 +189,8 @@ impl Playback {
                     {
                         self.boundary = Some(self.base + self.decoder.position());
                         self.decoder = next.decoder;
+                        self.tags = next.tags;
+                        self.new_source = true;
                         self.pcm = next.pcm;
                         return Ok(false);
                     }
@@ -304,9 +321,10 @@ mod joins {
 
     fn compare_pair(path: &Path, next: &Path, frames: usize, output_rate: u32, approve: bool) {
         let (endpoint, mut render) = Endpoint::simulated(output_rate);
-        let mut player = Playback::open(path, 0, endpoint, 100, &|| false).unwrap();
+        let mut player =
+            Playback::open(path, 0, endpoint, 100, ReplayTags::default(), &|| false).unwrap();
         assert!(player.near_end());
-        assert!(player.stage(next));
+        assert!(player.stage(next, ReplayTags::default()));
         let mut input = Vec::new();
         for part in [path, next].into_iter().take(if approve { 2 } else { 1 }) {
             let mut decoder = Decoder::open(part, None).unwrap();
@@ -331,7 +349,9 @@ mod joins {
         let mut crossed = false;
         let mut heard = 0;
         for i in 0..1000 {
-            let done = player.pump(100, &|| false, || approve).unwrap();
+            let done = player
+                .pump(100, (ReplayGain::Off, 0.), &|| false, || approve)
+                .unwrap();
             let (cursor, delta) = player.progress();
             heard += delta;
             if player.at_boundary() {
@@ -354,6 +374,38 @@ mod joins {
         assert!(actual == reference, "split and continuous PCM differ");
         assert!(heard.abs_diff(total as u64) <= 1);
         assert!(player.uninterrupted());
+    }
+
+    #[test]
+    fn replay_switches_at_source_boundary_inside_one_dsp_chunk() {
+        let path = Path::new("tests/fixtures/flac-stereo-24.bin");
+        let tags = |db| ReplayTags {
+            track: Some(db),
+            album: Some(-9.),
+            ..Default::default()
+        };
+        for mode in [ReplayGain::Track, ReplayGain::Album] {
+            let (endpoint, mut render) = Endpoint::simulated(48000);
+            let mut player = Playback::open(path, 0, endpoint, 100, tags(-3.), &|| false).unwrap();
+            assert!(player.stage(path, tags(-12.)));
+            for _ in 0..2 {
+                player.pump(100, (mode, 0.), &|| false, || true).unwrap();
+            }
+            let mut out = vec![0; 960 * 8];
+            assert_eq!(render.fill(&mut out, false), 960);
+            for (frame, bytes) in out.as_chunks::<8>().0.iter().enumerate().step_by(4) {
+                let sample = f32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let db = 20. * sample.abs().log10();
+                let expected = if mode == ReplayGain::Album {
+                    -9.
+                } else if frame < 480 {
+                    -3.
+                } else {
+                    -12.
+                };
+                assert!((db - expected).abs() < 0.1, "frame {frame} measured {db}");
+            }
+        }
     }
 
     #[test]
@@ -381,13 +433,14 @@ mod joins {
             .unwrap();
         compare_pair(path, &next, 6615, 48000, true);
         let (endpoint, _) = Endpoint::simulated(48000);
-        let mut player = Playback::open(path, 0, endpoint, 100, &|| false).unwrap();
+        let mut player =
+            Playback::open(path, 0, endpoint, 100, ReplayTags::default(), &|| false).unwrap();
         fs::write(&next, &wav[..23]).unwrap();
-        assert!(!player.stage(&next));
+        assert!(!player.stage(&next, ReplayTags::default()));
         wav[4..8].copy_from_slice(&36u32.to_le_bytes());
         wav[40..44].fill(0);
         fs::write(&next, &wav[..44]).unwrap();
-        assert!(!player.stage(&next));
+        assert!(!player.stage(&next, ReplayTags::default()));
         fs::remove_file(next).unwrap();
     }
 
@@ -399,6 +452,7 @@ mod joins {
             0,
             endpoint,
             100,
+            ReplayTags::default(),
             &|| false,
         )
         .unwrap();
@@ -409,10 +463,17 @@ mod joins {
             0,
             endpoint,
             100,
+            ReplayTags::default(),
             &|| false,
         )
         .unwrap();
-        assert!(!player.stage(Path::new("tests/fixtures/flac-stereo-24.bin")));
-        assert!(!player.stage(Path::new("tests/fixtures/wav-bare.bin")));
+        assert!(!player.stage(
+            Path::new("tests/fixtures/flac-stereo-24.bin"),
+            ReplayTags::default()
+        ));
+        assert!(!player.stage(
+            Path::new("tests/fixtures/wav-bare.bin"),
+            ReplayTags::default()
+        ));
     }
 }

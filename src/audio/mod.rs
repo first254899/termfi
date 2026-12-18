@@ -5,6 +5,7 @@ mod format;
 pub mod probe;
 pub(crate) mod shared;
 mod transport;
+pub(crate) use dsp::{ReplayGain, ReplayTags};
 pub(crate) use transport::Playback;
 
 use std::{io, path::PathBuf, thread};

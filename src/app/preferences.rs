@@ -2,6 +2,7 @@ use super::{
     config::atomic_write_file,
     events::{AppState, MockEqBand, MockSetting},
 };
+use crate::audio::ReplayGain;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -44,7 +45,7 @@ pub(crate) struct Output {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct Dsp {
-    replay_gain: String,
+    replay_gain: ReplayGain,
     preamp_db: f64,
     eq_enabled: bool,
     preset: String,
@@ -86,7 +87,7 @@ impl Default for Output {
 impl Default for Dsp {
     fn default() -> Self {
         Self {
-            replay_gain: "off".into(),
+            replay_gain: ReplayGain::Off,
             preamp_db: 0.0,
             eq_enabled: false,
             preset: "Flat".into(),
@@ -158,12 +159,15 @@ impl Preferences {
             || (!self.output.follow_default
                 && (self.output.device_id.trim().is_empty() || self.output.device_id == "default"))
             || self.output.device_id.chars().any(char::is_control)
-            || !matches!(self.dsp.replay_gain.as_str(), "off" | "track" | "album")
             || !(-24.0..=12.0).contains(&self.dsp.preamp_db)
         {
             return Err(io::Error::other("Unsupported or invalid preferences"));
         }
         Ok(())
+    }
+
+    pub(crate) fn replay(&self) -> (ReplayGain, f64) {
+        (self.dsp.replay_gain, self.dsp.preamp_db)
     }
 
     pub fn apply(&self, state: &mut AppState) {
@@ -177,7 +181,10 @@ impl Preferences {
             .entry("amber".into())
             .or_insert_with(|| BTreeMap::from([("accent".into(), Swatch::Rgb([255, 180, 64]))]));
         state.settings[1].value = if self.mouse { "On" } else { "Off" }.into();
-        state.settings.retain(|row| row.key != "ReplayGain");
+        (state.replay_gain, state.preamp_db) = self.replay();
+        if let Some(row) = state.settings.iter_mut().find(|s| s.key == "ReplayGain") {
+            row.value = format!("{:?}", state.replay_gain);
+        }
         state
             .eq_presets
             .insert("Flat".into(), state.eq_bands.clone());
@@ -205,6 +212,7 @@ impl Preferences {
         self.mouse = ui.mouse;
         self.theme = ui.theme;
         self.dsp.preset = ui.preset;
+        self.dsp.replay_gain = ui.replay_gain;
         if let Some(plan) = ui.bands
             && self.presets.get(&self.dsp.preset).and_then(bands).as_ref() != Some(&plan)
         {
@@ -239,6 +247,7 @@ pub fn warn(state: &mut AppState, message: String) {
 }
 
 pub(crate) struct Ui {
+    replay_gain: ReplayGain,
     volume: u8,
     mouse: bool,
     theme: String,
@@ -249,6 +258,7 @@ impl Ui {
     pub fn capture(state: &AppState) -> Self {
         Self {
             volume: state.volume,
+            replay_gain: state.replay_gain,
             mouse: state.mouse_enabled,
             theme: state.settings[0].value.clone(),
             preset: state.eq_preset.clone(),

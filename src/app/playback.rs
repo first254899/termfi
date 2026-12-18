@@ -3,7 +3,7 @@ use super::history::{Recorder, Updates};
 use super::queue::Edit;
 use super::session::Session;
 use crate::{
-    audio::{Playback, shared::Endpoint},
+    audio::{Playback, ReplayGain, ReplayTags, shared::Endpoint},
     db::Catalog,
     devices,
     library::{identity, scan},
@@ -23,7 +23,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn play(
+    path: PathBuf,
+    mode: super::config::DataDirMode,
+    output: Option<String>,
+    volume: Option<u8>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("termfi-shared".into())
+        .spawn(move || play_file(path, mode, output, volume))?
+        .join()
+        .map_err(|_| io::Error::other("Shared output worker stopped"))?
+}
+
+fn play_file(
+    path: PathBuf,
+    mode: super::config::DataDirMode,
+    output: Option<String>,
+    volume: Option<u8>,
+) -> io::Result<()> {
+    let owner = super::config::DataDirOwner::acquire(mode).map_err(io::Error::other)?;
+    let config = crate::app::preferences::File::open(owner.paths().config_path.clone())?;
+    config.prefs.output.shared()?;
+    let (mode, preamp) = config.prefs.replay();
+    let mut tags = ReplayTags::default();
+    if mode != ReplayGain::Off
+        && let Ok(media) = crate::library::tags::read(&path)
+    {
+        tags = ReplayTags {
+            track: media.gain,
+            track_peak: media.peak,
+            album: media.album_gain,
+            album_peak: media.album_peak,
+        };
+    }
+    crate::audio::shared::play_file(path, config, output, volume, tags.multiplier(mode, preamp))
+}
+
 struct Track {
+    tags: ReplayTags,
     path: PathBuf,
     artist: String,
     album: String,
@@ -33,7 +71,8 @@ struct Track {
 
 fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::error::Error>> {
     let mut stmt = db.prepare_cached(
-        "SELECT r.path,r.volume,l.rel,l.volume,l.file_id,t.duration_ms,t.rate_hz,a.name,b.title
+        "SELECT r.path,r.volume,l.rel,l.volume,l.file_id,t.duration_ms,t.rate_hz,a.name,b.title,
+          t.track_gain_db,t.track_peak,t.album_gain_db,t.album_peak
          FROM tracks t JOIN locations l ON l.track_id=t.id JOIN roots r ON r.id=l.root_id
          LEFT JOIN track_artists ta ON ta.track_id=t.id LEFT JOIN artists a ON a.id=ta.artist_id
          LEFT JOIN albums b ON b.id=t.album_id
@@ -61,6 +100,12 @@ fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::err
         return Err("Track identity changed. Rescan the library.".into());
     }
     Ok(Track {
+        tags: ReplayTags {
+            track: row.get(9).ok(),
+            track_peak: row.get(10).ok(),
+            album: row.get(11).ok(),
+            album_peak: row.get(12).ok(),
+        },
         path,
         duration_ms: row
             .get::<_, Option<i64>>(5)?
@@ -182,6 +227,7 @@ struct Link {
     generation: Arc<AtomicU64>,
     stop: AtomicU64,
     volume: AtomicU8,
+    replay: Mutex<(ReplayGain, f64)>,
     snapshot: Mutex<Option<Snapshot>>,
     // Progress is replaceable. Completion survives seeks, pauses and device changes.
     ended: Mutex<Option<(u64, bool)>>,
@@ -222,6 +268,7 @@ impl Client {
         let (send, receive) = mpsc::sync_channel(16);
         let link = Arc::new(Link::default());
         link.volume.store(state.volume, Release);
+        *link.replay.lock().unwrap() = (state.replay_gain, state.preamp_db);
         let worker = link.clone();
         let path = path.to_owned();
         let recorder = Recorder::start(scope, writer, link.recent.clone());
@@ -389,7 +436,9 @@ impl Client {
             }
         }
         for effect in effects.iter() {
-            if let Effect::SetVolume(v) = effect {
+            if matches!(effect, Effect::SaveConfig) {
+                *self.link.replay.lock().unwrap() = (state.replay_gain, state.preamp_db);
+            } else if let Effect::SetVolume(v) = effect {
                 self.link.volume.store(*v, Release);
             } else if is_control(effect) {
                 let generation = self.link.generation.load(Acquire) + 1;
@@ -645,6 +694,7 @@ fn run(
                                 intent.frame,
                                 ep,
                                 link.volume.load(Acquire),
+                                t.tags,
                                 &cancelled,
                             ) {
                                 Ok(session) => {
@@ -696,11 +746,12 @@ fn run(
                     staged = offered.and_then(|p| {
                         let db = Catalog::open_reader(path).ok()?;
                         let next = resolve(&db, p.track).ok()?;
-                        active.stage(&next.path).then_some((p, next))
+                        active.stage(&next.path, next.tags).then_some((p, next))
                     });
                 }
             }
-            let result = active.pump(link.volume.load(Acquire), &cancelled, || {
+            let replay = *link.replay.lock().unwrap();
+            let result = active.pump(link.volume.load(Acquire), replay, &cancelled, || {
                 let mut slot = link.join.lock().unwrap();
                 if let Some((plan, _)) = &staged
                     && *slot == Some((*plan, Phase::Offered))

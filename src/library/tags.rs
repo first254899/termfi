@@ -100,7 +100,7 @@ pub(super) fn open(path: &Path) -> super::Result<(File, u64)> {
     Ok(open_file(path)?)
 }
 
-pub(super) fn read(path: &Path) -> super::Result<Media> {
+pub(crate) fn read(path: &Path) -> super::Result<Media> {
     let (mut file, offset) = open(path)?;
     let size = file.metadata()?.len();
     let options = ParseOptions::new().read_cover_art(false);

@@ -693,6 +693,8 @@ pub struct AppState {
     pub position_sec: u32,
     pub duration_sec: u32,
     pub volume: u8,
+    pub(crate) replay_gain: crate::audio::ReplayGain,
+    pub(crate) preamp_db: f64,
     pub active_device: String,
     pub device_id: String,
     pub signal: String,
@@ -842,6 +844,8 @@ impl AppState {
             position_sec: 42,
             duration_sec: 222,
             volume: 80,
+            replay_gain: crate::audio::ReplayGain::Off,
+            preamp_db: 0.,
             active_device: "System default (Speakers)".to_string(),
 
             track_sort: TrackSort::TitleAsc,
@@ -2681,6 +2685,23 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
             {
                 theme.clone_from(next);
             }
+            effects.push(Effect::SaveConfig);
+            state.dirty = true;
+        }
+        (Route::Settings, _)
+            if state.live_browse
+                && state
+                    .settings
+                    .get(frame.selected)
+                    .is_some_and(|s| s.key == "ReplayGain") =>
+        {
+            use crate::audio::ReplayGain::*;
+            state.replay_gain = match state.replay_gain {
+                Off => Track,
+                Track => Album,
+                Album => Off,
+            };
+            state.settings[frame.selected].value = format!("{:?}", state.replay_gain);
             effects.push(Effect::SaveConfig);
             state.dirty = true;
         }

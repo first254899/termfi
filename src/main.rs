@@ -283,7 +283,7 @@ where
             Ok(None)
         }
         StartupCommand::Play(path, mode, output, volume) => {
-            audio::shared::play(path, mode, output, volume).map_err(StartupError::Output)?;
+            app::playback::play(path, mode, output, volume).map_err(StartupError::Output)?;
             Ok(None)
         }
         StartupCommand::Decode {

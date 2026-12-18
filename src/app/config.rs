@@ -732,6 +732,7 @@ mod tests {
         config.prefs.apply(&mut state);
         assert_eq!(state.volume, 50);
         state.volume = 65;
+        state.replay_gain = crate::audio::ReplayGain::Album;
         state.mouse_enabled = true;
         state.settings[0].value = "amber".into();
         state.eq_preset = "Custom".into();
@@ -753,6 +754,8 @@ mod tests {
         let mut app = AppState::new_mock(String::new(), false);
         reopened.prefs.apply(&mut app);
         assert_eq!(app.volume, 40);
+        assert_eq!(app.replay_gain, crate::audio::ReplayGain::Album);
+        assert_eq!(app.settings[2].value, "Album");
         assert!(app.mouse_enabled);
         assert_eq!(app.settings[0].value, "amber");
         assert_eq!(app.eq_bands[2].gain_db, -5);
@@ -771,6 +774,9 @@ mod tests {
             "[broken",
             "volume=101",
             "[dsp]\npreamp_db=nan",
+            "[dsp]\npreamp_db=12.1",
+            "[dsp]\npreamp_db=-24.1",
+            "[dsp]\nreplay_gain='invalid'",
         ] {
             fs::write(&path, bad).unwrap();
             assert!(File::open(path.clone()).is_err());

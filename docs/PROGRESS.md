@@ -2,7 +2,7 @@
 
 ## Current Status
 
-**Phase 8 · TF-08.1 (2026-12-18)** — Compatible sequential WAV PCM and FLAC tracks can share a stream. See the [join matrix and native test](TESTING.md#tf-081-source-joins). TF-08.2 ReplayGain is next.
+**Phase 8 · TF-08.2** — [ReplayGain](TESTING.md#tf-082-replaygain) and [qualified joins](TESTING.md#tf-081-source-joins) passed. TF-09.1 native exclusive format negotiation is next.
 
 TF-05.4 passed [USB audio recovery](WASAPI_BACKEND.md#tf-054-recovery-check) during both paused and active playback. The project owner permanently waived the TF-03.5 physical flash-drive test on 2026-12-18. Real storage disconnect and drive-letter reuse remain unverified and do not block release.
 

@@ -1,5 +1,34 @@
 # Verification and release evidence
 
+## TF-08.2 ReplayGain
+
+Run `cargo test --locked --bin termfi replay -- --nocapture`. A 1 kHz
+S16 sine at 48 kHz and quarter-scale amplitude produced these digital RMS
+measurements at unity volume. The tolerance is 0.1 dB.
+
+| Gain | Preamp | Linear peak | Expected dB | Measured dB |
+|---:|---:|---:|---:|---:|
+| −9 | +2 | absent | −7.000 | −7.001 |
+| +3 | +3 | 0.25 | +6.000 | +5.999 |
+| +6 | +6 | 0.50 | +6.021 | +6.020 |
+
+Two 480-frame FLAC segments shared a single DSP chunk. Track mode changed
+from −3 to −12 dB at frame 480. Album mode held −9 dB across both.
+Tests also cover missing or malformed tags, invalid peaks, the 10 ms ramp,
+keyboard selection and portable settings persistence.
+
+With `TERMFI_TEST_OUTPUT` set to the AB13X WASAPI ID, run
+`cargo test --release --locked --test data_dir_cli native_replay_gain_cli -- --ignored --nocapture`.
+The portable release read a silent 44.1 kHz mono FLAC with +6 dB track
+gain, 0.8 track peak, −7 dB album gain and 0.95 album peak. With +1 dB
+preamp it reported Off +0.00, Track +1.94 and Album −6.00 dB before volume.
+Each run delivered 7,200 frames with zero reported underruns and unchanged
+fixture bytes. The native queue join also passed in Album mode.
+Speakers (AB13X USB Audio) used driver 10.0.26100.10248, shared 48 kHz
+stereo F32 and a 480-frame period. Silent tests verify routing and timing.
+The amplitude figures above come from software samples, without DAC capture.
+The Windows toolchain, locked versions and features match TF-08.1 below.
+
 ## TF-08.1 source joins
 
 The playback worker pre-opens the next sequential entry within two seconds

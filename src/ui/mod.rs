@@ -608,6 +608,17 @@ mod tests {
         reduce(&mut state, event, &mut effects);
         assert_eq!(state.settings[0].value, "terminal");
         assert_eq!(effects, [Effect::SaveConfig]);
+        state.current_frame_mut().selected = 2;
+        for expected in ["Track", "Album", "Off"] {
+            effects.clear();
+            let event =
+                translate_event(press(KeyCode::Enter), Route::Settings, false, false, false)
+                    .unwrap();
+            reduce(&mut state, event, &mut effects);
+            assert_eq!(state.settings[2].value, expected);
+            assert_eq!(effects, [Effect::SaveConfig]);
+            terminal.draw(|f| render_app(&state, f)).unwrap();
+        }
     }
 
     #[test]
