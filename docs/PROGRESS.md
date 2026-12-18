@@ -4,7 +4,7 @@
 
 **Phase 7 · TF-07.2 (2026-12-18)** — The MVP includes persistent collections, listening history, smart shuffle and paused session restore. [MVP verification](TESTING.md) covers invalid settings, playback completion during controls, live navigation and large queue performance.
 
-Before release, verify removable library disconnect and drive reuse (TF-03.5) and disconnect USB audio during active playback (TF-05.4). Paused audio disconnect passed. TF-08.1 is the next feature task.
+TF-05.4 passed [USB audio recovery](WASAPI_BACKEND.md#tf-054-recovery-check) during both paused and active playback. The project owner permanently waived the TF-03.5 physical flash-drive test on 2026-12-18. Real storage disconnect and drive-letter reuse remain unverified and do not block release. TF-08.1 is the next feature task.
 
 ## Earlier milestones (December 2026)
 

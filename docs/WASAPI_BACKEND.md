@@ -2,6 +2,15 @@
 
 ## TF-05.4 recovery check
 
+On 2026-12-18 the playing-only rerun passed on Speakers (AB13X USB Audio),
+USB Audio Device driver 10.0.26100.10248. The silent 210-second mono S16
+44.1 kHz fixture used shared stereo F32 at 48 kHz with a 480-frame period.
+After rapid seeks from 1 s to 6 s, playback resumed and advanced to 7 s.
+Physical disconnection produced DeviceLost at 13 s. Reconnecting restored
+Playing at 14 s on the same pinned endpoint. Stop returned to Idle at 0 s.
+The test verified the fixture bytes were unchanged. This closes the active
+disconnect check left open by the earlier run.
+
 On 2026-12-17 the pinned Speakers (AB13X USB Audio) endpoint used USB Audio Device driver 10.0.26100.10248. A generated silent 44.1 kHz mono S16 WAV in a temporary catalog opened at 48 kHz stereo F32 with a 480-frame period. Playback paused at 1 s. Three rapid seeks (+5, +5, −5 s) landed at 6 s. Unplugging entered DeviceLost at 6 s. Reconnecting the same device restored Paused at 6 s. Resume advanced to 7 s. The second disconnect window expired when the track ended, so unplug during active playback remains unverified. A separate uninterrupted rerun confirmed Stop returned to Idle at 0 s.
 
 To repeat, set `TERMFI_TEST_OUTPUT` to the WASAPI ID from `termfi --list-outputs`. Set `TERMFI_TEST_UNPLUG` to `paused`, `playing` or `both`, or leave it unset for uninterrupted transport. Run `cargo test --locked --bin termfi native_transport_recovery -- --ignored --nocapture` and follow the prompts. This measures reported timing and device transitions only.
