@@ -222,6 +222,8 @@ enum Phase {
 
 #[derive(Default)]
 struct Link {
+    probe: Mutex<Option<String>>,
+    report: Mutex<Option<(String, String)>>,
     join: Mutex<Option<(Plan, Phase)>>,
     recent: Updates,
     generation: Arc<AtomicU64>,
@@ -275,8 +277,15 @@ impl Client {
         let saves = session.clone();
         scope.spawn(move || run(&path, receive, &worker, recorder, &saves));
         let (publish, devices) = mpsc::sync_channel(1);
+        let probes = link.clone();
         scope.spawn(move || {
             loop {
+                let request = probes.probe.lock().unwrap().take();
+                if let Some(id) = request {
+                    let report = crate::audio::exclusive::probe(id.clone(), None)
+                        .unwrap_or_else(|e| e.to_string());
+                    *probes.report.lock().unwrap() = Some((id, report));
+                }
                 let list = devices::outputs();
                 if let Err(mpsc::TrySendError::Disconnected(_)) = publish.try_send(list) {
                     break;
@@ -351,6 +360,15 @@ impl Client {
     }
 
     pub fn poll(&self, state: &mut AppState, effects: &mut Vec<Effect>) {
+        if let Some((id, result)) = self.link.report.lock().unwrap().take()
+            && state
+                .exclusive_probe
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == id)
+        {
+            state.exclusive_probe = Some((id, result));
+            state.dirty = true;
+        }
         // A very short successor can already have ended before the UI wakes.
         let completion = self.link.ended.lock().unwrap().take();
         let mut flush_required = self.sync_join(state, effects);
@@ -436,7 +454,9 @@ impl Client {
             }
         }
         for effect in effects.iter() {
-            if matches!(effect, Effect::SaveConfig) {
+            if let Effect::ProbeExclusive(id) = effect {
+                *self.link.probe.lock().unwrap() = Some(id.clone());
+            } else if matches!(effect, Effect::SaveConfig) {
                 *self.link.replay.lock().unwrap() = (state.replay_gain, state.preamp_db);
             } else if let Effect::SetVolume(v) = effect {
                 self.link.volume.store(*v, Release);

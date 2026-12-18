@@ -622,6 +622,38 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_probe_follows_highlighted_endpoint() {
+        use crate::app::events::{Effect, RouteFrame};
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        app.focus = FocusPane::Content;
+        app.route_stack = vec![RouteFrame::top_level(Route::Devices)];
+        app.devices[1].id = "wasapi:test".into();
+        app.current_frame_mut().selected = 1;
+        let event = translate_event(
+            press(KeyCode::Char('P')),
+            Route::Devices,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let mut effects = vec![];
+        reduce(&mut app, event, &mut effects);
+        assert!(matches!(effects.as_slice(),[Effect::ProbeExclusive(id)] if id=="wasapi:test"));
+        app.exclusive_probe = Some(("wasapi:test".into(), "Endpoint busy".into()));
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        for selected in [1, 0] {
+            app.current_frame_mut().selected = selected;
+            terminal.draw(|f| render_app(&app, f)).unwrap();
+            assert_eq!(
+                buffer_to_text(terminal.backend().buffer()).contains("Endpoint busy"),
+                selected == 1
+            );
+        }
+    }
+
+    #[test]
     fn live_queue_shows_pending_edit_and_maps_shortcuts() {
         use crate::app::{
             events::RouteFrame,

@@ -328,6 +328,7 @@ pub enum Action {
     RenamePlaylist,
     ToggleFavorite,
     CyclePresets,
+    ProbeExclusive,
     TextChar(char),
     Backspace,
     Paste(String),
@@ -370,6 +371,7 @@ pub enum Effect {
     SetVolume(u8),
     SeekDeltaSec(i64),
     SelectDevice { name: String },
+    ProbeExclusive(String),
     SaveConfig,
 }
 
@@ -734,6 +736,7 @@ pub struct AppState {
     pub recent: Vec<MockRecent>,
     pub eq_bands: Vec<MockEqBand>,
     pub devices: Vec<MockDevice>,
+    pub(crate) exclusive_probe: Option<(String, String)>,
     pub settings: Vec<MockSetting>,
 }
 
@@ -997,6 +1000,7 @@ impl AppState {
                 },
             ],
             eq_bands,
+            exclusive_probe: None,
             devices: vec![
                 MockDevice {
                     id: String::new(),
@@ -1115,6 +1119,13 @@ impl AppState {
                     keys: "a",
                     description: "Add library root",
                     scope: "Library",
+                });
+            }
+            if context_route == Route::Devices {
+                bindings.push(KeyBinding {
+                    keys: "P",
+                    description: "Probe exclusive 48 kHz stereo 24-bit PCM",
+                    scope: "Devices",
                 });
             }
             if context_route == Route::Playlists {
@@ -2174,6 +2185,13 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                         },
                     );
                 }
+                state.dirty = true;
+            }
+        }
+        Action::ProbeExclusive if state.live_browse && state.current_route() == Route::Devices => {
+            if let Some(dev) = state.devices.get(state.current_frame().selected) {
+                state.exclusive_probe = Some((dev.id.clone(), "Checking…".into()));
+                effects.push(Effect::ProbeExclusive(dev.id.clone()));
                 state.dirty = true;
             }
         }

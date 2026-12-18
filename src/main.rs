@@ -22,6 +22,7 @@ use db::writer::CatalogWriter;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupCommand {
     Outputs,
+    ProbeExclusive(PathBuf, String),
     Play(PathBuf, DataDirMode, Option<String>, Option<u8>),
     Run(DataDirMode),
     Relink(DataDirMode),
@@ -70,7 +71,7 @@ impl fmt::Display for StartupError {
             Self::Catalog(err) => write!(f, "{err}"),
             Self::Terminal(err) => write!(f, "terminal shell error: {err}"),
             Self::Decode(err) => write!(f, "decode error: {err}"),
-            Self::Output(err) => write!(f, "shared output error: {err}"),
+            Self::Output(err) => write!(f, "audio output error: {err}"),
         }
     }
 }
@@ -89,6 +90,7 @@ where
     let mut output = None;
     let mut volume = None;
     let mut list = false;
+    let mut probe = None;
     let mut seek_frame = None;
     let mut track_id = None;
     let mut iter = args.into_iter();
@@ -98,6 +100,12 @@ where
             "--portable" => mode = DataDirMode::Portable,
             "--relink" => relink = true,
             "--list-outputs" => list = true,
+            "--probe-exclusive" => {
+                let path = iter
+                    .next()
+                    .ok_or(StartupError::MissingArgumentValue("--probe-exclusive"))?;
+                probe = Some(PathBuf::from(path.as_ref()));
+            }
             "--play-shared" => {
                 let path = iter
                     .next()
@@ -180,7 +188,7 @@ where
         }
     }
 
-    if list || play.is_some() || volume.is_some() || output.is_some() {
+    if list || probe.is_some() || play.is_some() || volume.is_some() || output.is_some() {
         if decode_path.is_none()
             && restore_backup.is_none()
             && !confirm_replace
@@ -188,6 +196,17 @@ where
             && seek_frame.is_none()
             && track_id.is_none()
         {
+            if let Some(path) = probe {
+                if list || play.is_some() || volume.is_some() || mode != DataDirMode::Default {
+                    return Err(StartupError::UnknownArgument(
+                        "incompatible exclusive probe options".into(),
+                    ));
+                }
+                return Ok(StartupCommand::ProbeExclusive(
+                    path,
+                    output.unwrap_or_else(|| "default".into()),
+                ));
+            }
             if !list && let Some(path) = play {
                 return Ok(StartupCommand::Play(path, mode, output, volume));
             }
@@ -274,8 +293,14 @@ where
                 "       termfi --decode-check <media> [--track-id <id>] [--seek-frame <frame>]"
             );
             println!(
-                "       termfi --list-outputs | --play-shared <media> [--portable] [--output default|ID] [--volume 0..100]"
+                "       termfi --list-outputs | --play-shared <media> [--portable] [--output default|ID] [--volume 0..100]\n       termfi --probe-exclusive <media> [--output default|ID]"
             );
+            Ok(None)
+        }
+        StartupCommand::ProbeExclusive(path, id) => {
+            let result =
+                audio::exclusive::probe(id.clone(), Some(path)).map_err(StartupError::Output)?;
+            println!("Exclusive probe on {id}: {result}. No playback.");
             Ok(None)
         }
         StartupCommand::Outputs => {

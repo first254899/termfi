@@ -1,5 +1,13 @@
 # Windows output contract
 
+## TF-09.1 exclusive probe
+
+In Devices, press `P` to test 48 kHz stereo with 24 valid bits on the highlighted endpoint. For a file, run `termfi --probe-exclusive tests/fixtures/flac-stereo-24.bin` and repeat with `--output ID` from `--list-outputs`. The probe packs the first decoded block, initializes the client, reads its buffer size and releases it without starting playback. A busy endpoint can refuse this check.
+
+Realtek High Definition Audio(SST) driver 6.0.9553.1 accepted 24-in-24 extensible PCM at 48 kHz stereo with 512 frames via default and pinned selection. Missing IDs and lossy MP3 were refused. Alignment retry and legacy fallback have synthetic coverage. Streaming and physical bit accuracy remain unverified.
+
+Tested on x86_64-pc-windows-msvc with rustc 1.100.1 (20ddd0171), Windows SDK 10.0.26100.0 and windows 0.62.2 with added Win32_Media_Audio, Win32_Media_KernelStreaming, Win32_System_Com_StructuredStorage and Win32_System_Variant features.
+
 ## TF-05.4 recovery check
 
 On 2026-12-18 the playing-only rerun passed on Speakers (AB13X USB Audio),

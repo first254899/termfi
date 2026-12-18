@@ -2,7 +2,7 @@
 
 ## Current Status
 
-**Phase 8 · TF-08.2** — [ReplayGain](TESTING.md#tf-082-replaygain) and [qualified joins](TESTING.md#tf-081-source-joins) passed. TF-09.1 native exclusive format negotiation is next.
+**Phase 9 · TF-09.1** — [Exclusive format negotiation](WASAPI_BACKEND.md#tf-091-exclusive-probe) passed. TF-09.2 event-driven streaming is next.
 
 TF-05.4 passed [USB audio recovery](WASAPI_BACKEND.md#tf-054-recovery-check) during both paused and active playback. The project owner permanently waived the TF-03.5 physical flash-drive test on 2026-12-18. Real storage disconnect and drive-letter reuse remain unverified and do not block release.
 

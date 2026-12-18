@@ -1,6 +1,7 @@
 mod decode;
 mod delivery;
 mod dsp;
+pub(crate) mod exclusive;
 mod format;
 pub mod probe;
 pub(crate) mod shared;
