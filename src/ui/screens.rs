@@ -796,7 +796,17 @@ fn build_route_rows(
             )
         }
         (Route::Devices, _) => {
-            let hdr = "Mode: Shared       Select endpoint".to_string();
+            let hdr = match &state.exclusive_probe {
+                Some((id, result))
+                    if state
+                        .devices
+                        .get(current.selected)
+                        .is_some_and(|dev| dev.id == *id) =>
+                {
+                    format!("Exclusive probe: {result}")
+                }
+                _ => "Mode: Shared       Select endpoint".to_string(),
+            };
             let rows = state
                 .devices
                 .iter()
@@ -811,7 +821,12 @@ fn build_route_rows(
                     format!("{star}{} ({})", d.name, d.status)
                 })
                 .collect();
-            (Some(hdr), rows, Some("Enter: select endpoint".to_string()))
+            let footer = if state.live_browse {
+                "Enter: shared   P: probe exclusive 48k/24 stereo"
+            } else {
+                "Enter: select endpoint"
+            };
+            (Some(hdr), rows, Some(footer.to_string()))
         }
         (Route::Settings, _) => {
             let hdr = "Setting               Value".to_string();
@@ -831,7 +846,7 @@ fn build_route_rows(
                 rows,
                 Some(
                     if state.live_browse {
-                        "Enter: change theme or mouse"
+                        "Enter: change selected setting"
                     } else {
                         "Enter: toggle setting"
                     }

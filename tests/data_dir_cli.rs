@@ -139,6 +139,49 @@ fn missing_pinned_output_never_falls_back() {
     assert!(!tmp.path.join("data/shared-output.txt").exists());
 }
 
+#[path = "fixtures/tagged.rs"]
+mod tagged;
+
+#[test]
+#[ignore = "silent ReplayGain FLAC on TERMFI_TEST_OUTPUT"]
+fn native_replay_gain_cli() {
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let tmp = TempDir::new("replay_gain");
+    let exe = tmp.path.join("termfi.exe");
+    fs::copy(env!("CARGO_BIN_EXE_termfi"), &exe).unwrap();
+    fs::create_dir(tmp.path.join("data")).unwrap();
+    let path = tmp.path.join("silent.flac");
+    let bytes = tagged::flac(&[
+        "REPLAYGAIN_TRACK_GAIN=+6.0 dB",
+        "REPLAYGAIN_TRACK_PEAK=0.8",
+        "REPLAYGAIN_ALBUM_GAIN=-7.0 dB",
+        "REPLAYGAIN_ALBUM_PEAK=0.95",
+    ]);
+    fs::write(&path, &bytes).unwrap();
+    for (mode, expected) in [
+        ("off", "Off +0.00"),
+        ("track", "Track +1.94"),
+        ("album", "Album -6.00"),
+    ] {
+        fs::write(
+            tmp.path.join("data/config.toml"),
+            format!("[dsp]\nreplay_gain='{mode}'\npreamp_db=1.0\n"),
+        )
+        .unwrap();
+        let result = Command::new(&exe)
+            .args(["--portable", "--output", &id, "--play-shared"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let status = String::from_utf8_lossy(&result.stdout);
+        println!("{status}");
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert!(status.contains(&format!("ReplayGain {expected} dB")));
+        assert!(status.contains(", 0 underruns"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
 #[test]
 #[ignore = "plays a quiet 440 Hz tone through a named WASAPI endpoint"]
 fn native_shared_speakers() {

@@ -186,6 +186,7 @@ fn translate_key(
         }
         KeyCode::Char('e') if !is_repeat => Some(Action::RenamePlaylist),
         KeyCode::Char('f') if !is_repeat => Some(Action::ToggleFavorite),
+        KeyCode::Char('P') if route == Route::Devices && !is_repeat => Some(Action::ProbeExclusive),
         KeyCode::Char('p') if !is_repeat => Some(Action::CyclePresets),
         KeyCode::Char('q') | KeyCode::Char('Q') if !is_repeat => Some(Action::Quit),
         _ => None,

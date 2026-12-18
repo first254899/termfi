@@ -80,4 +80,12 @@ eq_enabled = false
 preset = "Flat"
 ```
 
+In Settings, press Enter on ReplayGain to cycle Off, Track and Album.
+The saved TOML values are `off`, `track` and `album`. Configure
+`preamp_db` from −24 to +12 dB. Album mode falls back to the track
+gain when album gain is missing. Each gain uses only its own optional peak.
+Valid positive peaks always limit the boost. Off and untagged tracks use
+unity gain before volume. Volume now follows the squared slider fraction,
+so 50% gives 25% amplitude. Live changes ramp over 10 ms.
+
 For a pinned device store device_id and display_hint under output. A custom theme maps semantic color names to RGB triples or Terminal defaults. Each custom preset stores an ordered array of exactly ten tables with hz, q and gain_db fields under presets.<name>. The built-in Flat preset uses the centers in DSP. An invalid preset disables that preset with a settings error and keeps the prior active plan. Store timestamps and RNG state independent of UI language and time zone.

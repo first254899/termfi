@@ -328,6 +328,7 @@ pub enum Action {
     RenamePlaylist,
     ToggleFavorite,
     CyclePresets,
+    ProbeExclusive,
     TextChar(char),
     Backspace,
     Paste(String),
@@ -370,6 +371,7 @@ pub enum Effect {
     SetVolume(u8),
     SeekDeltaSec(i64),
     SelectDevice { name: String },
+    ProbeExclusive(String),
     SaveConfig,
 }
 
@@ -693,6 +695,8 @@ pub struct AppState {
     pub position_sec: u32,
     pub duration_sec: u32,
     pub volume: u8,
+    pub(crate) replay_gain: crate::audio::ReplayGain,
+    pub(crate) preamp_db: f64,
     pub active_device: String,
     pub device_id: String,
     pub signal: String,
@@ -732,6 +736,7 @@ pub struct AppState {
     pub recent: Vec<MockRecent>,
     pub eq_bands: Vec<MockEqBand>,
     pub devices: Vec<MockDevice>,
+    pub(crate) exclusive_probe: Option<(String, String)>,
     pub settings: Vec<MockSetting>,
 }
 
@@ -842,6 +847,8 @@ impl AppState {
             position_sec: 42,
             duration_sec: 222,
             volume: 80,
+            replay_gain: crate::audio::ReplayGain::Off,
+            preamp_db: 0.,
             active_device: "System default (Speakers)".to_string(),
 
             track_sort: TrackSort::TitleAsc,
@@ -993,6 +1000,7 @@ impl AppState {
                 },
             ],
             eq_bands,
+            exclusive_probe: None,
             devices: vec![
                 MockDevice {
                     id: String::new(),
@@ -1111,6 +1119,13 @@ impl AppState {
                     keys: "a",
                     description: "Add library root",
                     scope: "Library",
+                });
+            }
+            if context_route == Route::Devices {
+                bindings.push(KeyBinding {
+                    keys: "P",
+                    description: "Probe exclusive 48 kHz stereo 24-bit PCM",
+                    scope: "Devices",
                 });
             }
             if context_route == Route::Playlists {
@@ -2173,6 +2188,13 @@ fn reduce_action(state: &mut AppState, action: Action, effects: &mut Vec<Effect>
                 state.dirty = true;
             }
         }
+        Action::ProbeExclusive if state.live_browse && state.current_route() == Route::Devices => {
+            if let Some(dev) = state.devices.get(state.current_frame().selected) {
+                state.exclusive_probe = Some((dev.id.clone(), "Checking…".into()));
+                effects.push(Effect::ProbeExclusive(dev.id.clone()));
+                state.dirty = true;
+            }
+        }
         Action::CyclePresets if state.live_browse && state.current_route() == Route::Equalizer => {
             if let Some((name, bands)) = state
                 .eq_presets
@@ -2681,6 +2703,23 @@ fn handle_enter(state: &mut AppState, effects: &mut Vec<Effect>) {
             {
                 theme.clone_from(next);
             }
+            effects.push(Effect::SaveConfig);
+            state.dirty = true;
+        }
+        (Route::Settings, _)
+            if state.live_browse
+                && state
+                    .settings
+                    .get(frame.selected)
+                    .is_some_and(|s| s.key == "ReplayGain") =>
+        {
+            use crate::audio::ReplayGain::*;
+            state.replay_gain = match state.replay_gain {
+                Off => Track,
+                Track => Album,
+                Album => Off,
+            };
+            state.settings[frame.selected].value = format!("{:?}", state.replay_gain);
             effects.push(Effect::SaveConfig);
             state.dirty = true;
         }

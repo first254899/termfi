@@ -1,8 +1,9 @@
 use super::events::{AppState, Effect, Event, MockDevice, Route, TransportStatus, reduce};
 use super::history::{Recorder, Updates};
+use super::queue::Edit;
 use super::session::Session;
 use crate::{
-    audio::{Playback, shared::Endpoint},
+    audio::{Playback, ReplayGain, ReplayTags, shared::Endpoint},
     db::Catalog,
     devices,
     library::{identity, scan},
@@ -22,7 +23,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn play(
+    path: PathBuf,
+    mode: super::config::DataDirMode,
+    output: Option<String>,
+    volume: Option<u8>,
+) -> io::Result<()> {
+    thread::Builder::new()
+        .name("termfi-shared".into())
+        .spawn(move || play_file(path, mode, output, volume))?
+        .join()
+        .map_err(|_| io::Error::other("Shared output worker stopped"))?
+}
+
+fn play_file(
+    path: PathBuf,
+    mode: super::config::DataDirMode,
+    output: Option<String>,
+    volume: Option<u8>,
+) -> io::Result<()> {
+    let owner = super::config::DataDirOwner::acquire(mode).map_err(io::Error::other)?;
+    let config = crate::app::preferences::File::open(owner.paths().config_path.clone())?;
+    config.prefs.output.shared()?;
+    let (mode, preamp) = config.prefs.replay();
+    let mut tags = ReplayTags::default();
+    if mode != ReplayGain::Off
+        && let Ok(media) = crate::library::tags::read(&path)
+    {
+        tags = ReplayTags {
+            track: media.gain,
+            track_peak: media.peak,
+            album: media.album_gain,
+            album_peak: media.album_peak,
+        };
+    }
+    crate::audio::shared::play_file(path, config, output, volume, tags.multiplier(mode, preamp))
+}
+
 struct Track {
+    tags: ReplayTags,
     path: PathBuf,
     artist: String,
     album: String,
@@ -32,7 +71,8 @@ struct Track {
 
 fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::error::Error>> {
     let mut stmt = db.prepare_cached(
-        "SELECT r.path,r.volume,l.rel,l.volume,l.file_id,t.duration_ms,t.rate_hz,a.name,b.title
+        "SELECT r.path,r.volume,l.rel,l.volume,l.file_id,t.duration_ms,t.rate_hz,a.name,b.title,
+          t.track_gain_db,t.track_peak,t.album_gain_db,t.album_peak
          FROM tracks t JOIN locations l ON l.track_id=t.id JOIN roots r ON r.id=l.root_id
          LEFT JOIN track_artists ta ON ta.track_id=t.id LEFT JOIN artists a ON a.id=ta.artist_id
          LEFT JOIN albums b ON b.id=t.album_id
@@ -60,6 +100,12 @@ fn resolve(db: &rusqlite::Connection, id: i64) -> Result<Track, Box<dyn std::err
         return Err("Track identity changed. Rescan the library.".into());
     }
     Ok(Track {
+        tags: ReplayTags {
+            track: row.get(9).ok(),
+            track_peak: row.get(10).ok(),
+            album: row.get(11).ok(),
+            album_peak: row.get(12).ok(),
+        },
         path,
         duration_ms: row
             .get::<_, Option<i64>>(5)?
@@ -158,12 +204,32 @@ struct Snapshot {
     notice: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Plan {
+    generation: u64,
+    revision: i64,
+    from: i64,
+    entry: i64,
+    track: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Offered,
+    Appended,
+    Presented,
+}
+
 #[derive(Default)]
 struct Link {
+    probe: Mutex<Option<String>>,
+    report: Mutex<Option<(String, String)>>,
+    join: Mutex<Option<(Plan, Phase)>>,
     recent: Updates,
     generation: Arc<AtomicU64>,
     stop: AtomicU64,
     volume: AtomicU8,
+    replay: Mutex<(ReplayGain, f64)>,
     snapshot: Mutex<Option<Snapshot>>,
     // Progress is replaceable. Completion survives seeks, pauses and device changes.
     ended: Mutex<Option<(u64, bool)>>,
@@ -204,14 +270,22 @@ impl Client {
         let (send, receive) = mpsc::sync_channel(16);
         let link = Arc::new(Link::default());
         link.volume.store(state.volume, Release);
+        *link.replay.lock().unwrap() = (state.replay_gain, state.preamp_db);
         let worker = link.clone();
         let path = path.to_owned();
         let recorder = Recorder::start(scope, writer, link.recent.clone());
         let saves = session.clone();
         scope.spawn(move || run(&path, receive, &worker, recorder, &saves));
         let (publish, devices) = mpsc::sync_channel(1);
+        let probes = link.clone();
         scope.spawn(move || {
             loop {
+                let request = probes.probe.lock().unwrap().take();
+                if let Some(id) = request {
+                    let report = crate::audio::exclusive::probe(id.clone(), None)
+                        .unwrap_or_else(|e| e.to_string());
+                    *probes.report.lock().unwrap() = Some((id, report));
+                }
                 let list = devices::outputs();
                 if let Err(mpsc::TrySendError::Disconnected(_)) = publish.try_send(list) {
                     break;
@@ -227,7 +301,77 @@ impl Client {
         }
     }
 
+    // Return whether buffered audio must be invalidated even if the command queue is full.
+    fn sync_join(&self, state: &mut AppState, effects: &mut Vec<Effect>) -> bool {
+        let mut slot = self.link.join.lock().unwrap();
+        let Some((plan, phase)) = *slot else {
+            return false;
+        };
+        if effects.iter().any(replaces_track) {
+            *slot = None;
+        } else if state.queue_state.pending.is_some()
+            || state.queue_state.revision != plan.revision
+            || state.playing_id != Some(plan.from)
+        {
+            *slot = None;
+            // A zero-distance seek invalidates buffered successor frames and re-primes the stream.
+            if phase == Phase::Appended && !effects.iter().any(is_control) {
+                effects.push(Effect::SeekDeltaSec(0));
+            } else if phase == Phase::Presented {
+                effects.push(Effect::Stop);
+                state.queue_step(false, Some(false));
+            }
+        } else if phase == Phase::Presented {
+            *slot = None;
+            state.playing_id = Some(plan.entry);
+            if let Some(row) = state.queue.iter().find(|q| q.id == plan.entry) {
+                state.current_title.clone_from(&row.title);
+            }
+            state.position_sec = 0;
+            state.restart_previous = false;
+            state.request_queue(Edit::Joined(plan.entry));
+        } else if effects.iter().any(is_control) {
+            // Revoke under the same lock the worker uses to commit the boundary.
+            *slot = None;
+        }
+        phase == Phase::Appended && slot.is_none()
+    }
+
+    fn offer(&self, state: &AppState, generation: u64) {
+        let Some(from) = state.playing_id else { return };
+        if state.queue_state.pending.is_some() {
+            return;
+        }
+        let mut slot = self.link.join.lock().unwrap();
+        if slot.is_none()
+            && let Some((entry, track)) = state.successor()
+        {
+            *slot = Some((
+                Plan {
+                    generation,
+                    revision: state.queue_state.revision,
+                    from,
+                    entry,
+                    track,
+                },
+                Phase::Offered,
+            ));
+        }
+    }
+
     pub fn poll(&self, state: &mut AppState, effects: &mut Vec<Effect>) {
+        if let Some((id, result)) = self.link.report.lock().unwrap().take()
+            && state
+                .exclusive_probe
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending == id)
+        {
+            state.exclusive_probe = Some((id, result));
+            state.dirty = true;
+        }
+        // A very short successor can already have ended before the UI wakes.
+        let completion = self.link.ended.lock().unwrap().take();
+        let mut flush_required = self.sync_join(state, effects);
         if let Some(update) = self.link.recent.try_lock().ok().and_then(|mut s| s.take()) {
             match update {
                 Ok(rows) => {
@@ -292,7 +436,7 @@ impl Client {
                 state.status_notice = Some(message);
             }
         }
-        if let Some((generation, failed)) = self.link.ended.lock().unwrap().take()
+        if let Some((generation, failed)) = completion
             && generation >= self.link.replacement.load(Acquire)
             && !effects.iter().any(replaces_track)
         {
@@ -310,7 +454,11 @@ impl Client {
             }
         }
         for effect in effects.iter() {
-            if let Effect::SetVolume(v) = effect {
+            if let Effect::ProbeExclusive(id) = effect {
+                *self.link.probe.lock().unwrap() = Some(id.clone());
+            } else if matches!(effect, Effect::SaveConfig) {
+                *self.link.replay.lock().unwrap() = (state.replay_gain, state.preamp_db);
+            } else if let Effect::SetVolume(v) = effect {
                 self.link.volume.store(*v, Release);
             } else if is_control(effect) {
                 let generation = self.link.generation.load(Acquire) + 1;
@@ -320,7 +468,8 @@ impl Client {
                 if matches!(effect, Effect::Stop) {
                     self.link.stop.store(generation, Release);
                 } else if let Err(error) = self.send.try_send((generation, effect.clone())) {
-                    if replaces_track(effect) {
+                    if replaces_track(effect) || flush_required {
+                        self.link.replacement.store(generation, Release);
                         self.link.stop.store(generation, Release);
                         self.link.generation.store(generation, Release);
                         state.clear_playback();
@@ -341,8 +490,16 @@ impl Client {
                 if let Some(session) = &self.session {
                     session.target(state, generation);
                 }
+                flush_required = false;
+                *self.link.join.lock().unwrap() = None;
+                if !matches!(effect, Effect::Stop) {
+                    self.offer(state, generation);
+                }
                 self.link.generation.store(generation, Release);
             }
+        }
+        if !effects.iter().any(is_control) {
+            self.offer(state, self.link.generation.load(Acquire));
         }
     }
 }
@@ -387,8 +544,12 @@ fn run(
     let mut dirty = true;
     let mut pending_seek = 0i64;
     let mut queued = None;
+    let mut attempted = None;
+    let mut staged: Option<(Plan, Track)> = None;
     loop {
         if generation != link.generation.load(Acquire) {
+            staged = None;
+            attempted = None;
             if let Some(mut old) = player.take() {
                 let (cursor, delta) = old.progress();
                 intent.frame = cursor;
@@ -553,6 +714,7 @@ fn run(
                                 intent.frame,
                                 ep,
                                 link.volume.load(Acquire),
+                                t.tags,
                                 &cancelled,
                             ) {
                                 Ok(session) => {
@@ -593,11 +755,66 @@ fn run(
             }
         }
         if let Some(active) = &mut player {
-            let result = active.pump(link.volume.load(Acquire), &cancelled);
+            if active.near_end() {
+                let offered = match *link.join.lock().unwrap() {
+                    Some((p, Phase::Offered)) if p.generation == generation => Some(p),
+                    _ => None,
+                };
+                if attempted != offered {
+                    attempted = offered;
+                    active.discard_stage();
+                    staged = offered.and_then(|p| {
+                        let db = Catalog::open_reader(path).ok()?;
+                        let next = resolve(&db, p.track).ok()?;
+                        active.stage(&next.path, next.tags).then_some((p, next))
+                    });
+                }
+            }
+            let replay = *link.replay.lock().unwrap();
+            let result = active.pump(link.volume.load(Acquire), replay, &cancelled, || {
+                let mut slot = link.join.lock().unwrap();
+                if let Some((plan, _)) = &staged
+                    && *slot == Some((*plan, Phase::Offered))
+                {
+                    *slot = Some((*plan, Phase::Appended));
+                    true
+                } else {
+                    false
+                }
+            });
             let (cursor, delta) = active.progress();
             intent.frame = cursor;
             if let Some(id) = intent.id {
                 history.observe(id, delta, active.rate());
+            }
+            if active.at_boundary()
+                && let Some((plan, next)) = staged.take()
+            {
+                let mut slot = link.join.lock().unwrap();
+                if *slot != Some((plan, Phase::Appended)) {
+                    continue;
+                }
+                *slot = Some((plan, Phase::Presented));
+                drop(slot);
+                active.cross_boundary();
+                history.save("ended");
+                let (frame, heard) = active.progress();
+                intent.id = Some(plan.track);
+                intent.frame = frame;
+                intent.duration_ms = next.duration_ms;
+                track = Some(next);
+                checkpoint_ms = 0;
+                history.observe(plan.track, heard, active.rate());
+                signal = format!(
+                    "{} · {}",
+                    active.signal(),
+                    if active.uninterrupted() {
+                        "gapless"
+                    } else {
+                        "joined after underrun"
+                    }
+                );
+                dirty = true;
             }
             match result {
                 Ok(false) => {}
@@ -611,6 +828,13 @@ fn run(
                 }
                 Err(e) => {
                     if active.lost() || e.kind() == io::ErrorKind::TimedOut {
+                        attempted = None;
+                        staged = None;
+                        let mut slot = link.join.lock().unwrap();
+                        if let Some((plan, Phase::Appended)) = *slot {
+                            *slot = Some((plan, Phase::Offered));
+                        }
+                        drop(slot);
                         save_cursor = true;
                         history.save("open");
                         intent.lost(Instant::now());
@@ -629,6 +853,7 @@ fn run(
         if previous.is_none()
             && let Some(ms) = intent.position_ms()
             && (save_cursor || (player.is_some() && ms.saturating_sub(checkpoint_ms) >= 5000))
+            && !matches!(*link.join.lock().unwrap(), Some((_, Phase::Presented)))
         {
             saves.cursor(generation, ms, false);
             save_cursor = false;
@@ -675,6 +900,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn joins_wait_for_presentation_and_flush_only_after_append() {
+        let (send, _receive) = mpsc::sync_channel(4);
+        let (_, devices) = mpsc::sync_channel(1);
+        let client = Client {
+            session: None,
+            send,
+            devices,
+            link: Arc::default(),
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        let first = app.queue[0].id;
+        let second = app.queue[1].id;
+        app.playing_id = Some(first);
+        client.offer(&app, 0);
+        let (plan, _) = client.link.join.lock().unwrap().unwrap();
+        app.queue_state.revision += 1;
+        let mut effects = vec![];
+        client.sync_join(&mut app, &mut effects);
+        assert!(effects.is_empty());
+        *client.link.join.lock().unwrap() = Some((plan, Phase::Appended));
+        client.sync_join(&mut app, &mut effects);
+        assert_eq!(effects, [Effect::SeekDeltaSec(0)]);
+        assert_eq!(app.playing_id, Some(first));
+        client.offer(&app, 1);
+        let (plan, _) = client.link.join.lock().unwrap().unwrap();
+        *client.link.join.lock().unwrap() = Some((plan, Phase::Presented));
+        client.sync_join(&mut app, &mut vec![]);
+        assert_eq!(app.playing_id, Some(second));
+        assert_eq!(app.queue_state.pending, Some(Edit::Joined(second)));
+    }
+
+    #[test]
     fn completion_survives_controls_but_never_replaces_a_new_track() {
         let (send, _receive) = mpsc::sync_channel(4);
         let (_, devices) = mpsc::sync_channel(1);
@@ -699,6 +956,26 @@ mod tests {
         assert!(app.queue_state.pending.take().is_some());
         client.poll(&mut app, &mut vec![]);
         assert!(app.queue_state.pending.is_none());
+    }
+
+    #[test]
+    fn saturated_seek_cannot_leave_revoked_join_playing() {
+        let (send, _receive) = mpsc::sync_channel(1);
+        let (_, devices) = mpsc::sync_channel(1);
+        let client = Client {
+            session: None,
+            send,
+            devices,
+            link: Arc::default(),
+        };
+        let mut app = AppState::new_mock(String::new(), false);
+        app.playing_id = Some(app.queue[0].id);
+        client.poll(&mut app, &mut vec![Effect::LoadTrack(1)]);
+        client.link.join.lock().unwrap().as_mut().unwrap().1 = Phase::Appended;
+        client.poll(&mut app, &mut vec![Effect::SeekDeltaSec(5)]);
+        assert_eq!(client.link.stop.load(Acquire), 2);
+        assert_eq!(client.link.replacement.load(Acquire), 2);
+        assert!(app.playing_id.is_none());
     }
 
     #[test]

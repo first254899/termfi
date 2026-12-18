@@ -76,6 +76,9 @@ impl Session {
             }
         };
         prefs.apply(state);
+        if file.is_err() {
+            state.settings.retain(|row| row.key != "ReplayGain");
+        }
         let device = prefs.output.device().to_owned();
         let blocked = if file.is_err() {
             true

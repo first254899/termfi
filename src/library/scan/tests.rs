@@ -379,19 +379,9 @@ stem'"
     }
 }
 
-fn flac(fields: &[&str]) -> Vec<u8> {
-    let bare = include_bytes!("../../../tests/fixtures/flac-bare.bin");
-    let mut bytes = bare[..56].to_vec();
-    bytes.extend((fields.len() as u32).to_le_bytes());
-    for field in fields {
-        bytes.extend((field.len() as u32).to_le_bytes());
-        bytes.extend(field.as_bytes());
-    }
-    let length = (bytes.len() - 46) as u32;
-    bytes[43..46].copy_from_slice(&length.to_be_bytes()[1..]);
-    bytes.extend(&bare[60..]);
-    bytes
-}
+#[path = "../../../tests/fixtures/tagged.rs"]
+mod tagged;
+use tagged::flac;
 
 #[test]
 fn shared_release_keeps_display_and_search_in_sync() {
@@ -643,6 +633,85 @@ fn native_session_restore() {
             assert!(cursor() >= 10000);
         }
     }
+}
+
+#[test]
+#[ignore = "silent shared join on TERMFI_TEST_OUTPUT"]
+fn native_gapless_join() {
+    use crate::app::{
+        events::{AppState, TransportStatus},
+        playback, queue,
+    };
+    let id = std::env::var("TERMFI_TEST_OUTPUT").unwrap();
+    let f = Fixture::new();
+    fs::write(f.root.path.join("join.wav"), silent_wav(2)).unwrap();
+    fs::write(
+        f.temp.0.join("config.toml"),
+        "[dsp]\nreplay_gain='album'\npreamp_db=1.0",
+    )
+    .unwrap();
+    assert!(f.scanner().run(&f.root).unwrap().0);
+    f.writer
+        .execute_sync(crate::db::writer::WritePriority::Interactive, |tx| {
+            tx.execute_batch(
+                "UPDATE tracks SET track_gain_db=-3.0,album_gain_db=-7.0,album_peak=0.9;
+            INSERT INTO queue_entries SELECT 1,id,0 FROM tracks;
+            INSERT INTO queue_entries SELECT 2,id,1 FROM tracks;
+            UPDATE session SET entry_id=1;",
+            )
+        })
+        .unwrap();
+    let db = f.temp.0.join("library.sqlite3");
+    std::thread::scope(|scope| {
+        let mut app = AppState::new_mock(String::new(), false);
+        app.live_browse = true;
+        let audio = playback::Client::start(scope, &db, &mut app, &f.writer);
+        let mut client = queue::Client::start(scope, &f.writer, &mut app);
+        let mut effects = vec![Effect::SelectDevice { name: id.clone() }];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut started = false;
+        let mut joined = false;
+        loop {
+            client.poll(&mut app, &mut effects);
+            audio.poll(&mut app, &mut effects);
+            effects.clear();
+            if app.queue_state.pending.is_none() && app.device_id == id {
+                if !started && app.transport == TransportStatus::Paused {
+                    started = true;
+                    effects.push(Effect::TogglePlayback);
+                } else if !joined
+                    && app.playing_id == Some(2)
+                    && app.transport == TransportStatus::Playing
+                {
+                    println!("{} {}", app.active_device, app.signal);
+                    assert_eq!(app.replay_gain, crate::audio::ReplayGain::Album);
+                    assert_eq!(app.preamp_db, 1.);
+                    assert!(app.signal.contains("gapless"));
+                    assert_eq!(f.count("SELECT entry_id FROM session"), 2);
+                    joined = true;
+                } else if joined
+                    && app.transport == TransportStatus::Idle
+                    && app.playing_id.is_none()
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?} {:?} {:?}",
+                app.playing_id,
+                app.transport,
+                app.status_notice
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(
+        f.count(
+            "SELECT count(*) FROM history WHERE reason='ended' AND heard_ms BETWEEN 1999 AND 2001"
+        ),
+        2
+    );
 }
 
 #[test]

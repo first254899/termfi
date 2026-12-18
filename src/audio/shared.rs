@@ -3,10 +3,7 @@ use super::{
     delivery::{self, Clock, Feed},
     dsp::Dsp,
 };
-use crate::{
-    app::config::{DataDirMode, DataDirOwner},
-    devices,
-};
+use crate::devices;
 use cpal::traits::{DeviceTrait, StreamTrait};
 use std::{
     io::{self, Read},
@@ -81,28 +78,13 @@ impl Output {
     }
 }
 
-pub(crate) fn play(
+pub(crate) fn play_file(
     path: PathBuf,
-    mode: DataDirMode,
+    mut config: crate::app::preferences::File,
     output: Option<String>,
     volume: Option<u8>,
+    replay_gain: f32,
 ) -> io::Result<()> {
-    thread::Builder::new()
-        .name("termfi-shared".into())
-        .spawn(move || play_file(path, mode, output, volume))?
-        .join()
-        .map_err(|_| io::Error::other("Shared output worker stopped"))?
-}
-
-fn play_file(
-    path: PathBuf,
-    mode: DataDirMode,
-    output: Option<String>,
-    volume: Option<u8>,
-) -> io::Result<()> {
-    let owner = DataDirOwner::acquire(mode).map_err(io::Error::other)?;
-    let mut config = crate::app::preferences::File::open(owner.paths().config_path.clone())?;
-    config.prefs.output.shared()?;
     let volume = volume.unwrap_or(config.prefs.volume);
     let id = match &output {
         Some(id) => id.clone(),
@@ -117,16 +99,19 @@ fn play_file(
     let format = first.format.clone();
     let endpoint = Endpoint::open(device, decoder.track_id, 0, None)?;
     let mut dsp = Dsp::new(&format, endpoint.rate, endpoint.channels, volume)?;
+    dsp.set_replay(replay_gain, true);
     if output.is_some() {
         config.prefs.output.pin(id, endpoint.name.clone());
         config.save()?;
     }
     println!(
-        "Shared | {} Hz {} ch {:?} -> {} | volume {volume}%",
+        "Shared | {} Hz {} ch {:?} -> {} | volume {volume}% | ReplayGain {:?} {:+.2} dB",
         format.rate,
         format.channels.count(),
         format.storage,
-        endpoint.description
+        endpoint.description,
+        config.prefs.replay().0,
+        20. * replay_gain.log10()
     );
     let Endpoint {
         mut out, stream, ..
@@ -168,7 +153,7 @@ pub(crate) fn saved_device(pin: &std::path::Path) -> io::Result<String> {
 }
 
 pub(crate) struct Endpoint {
-    stream: cpal::Stream,
+    stream: Option<cpal::Stream>,
     pub(super) out: Output,
     pub(super) rate: u32,
     pub(super) channels: usize,
@@ -177,6 +162,27 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    #[cfg(test)]
+    pub(super) fn simulated(rate: u32) -> (Self, delivery::Render) {
+        let (feed, render, clock) = delivery::stream(rate, 97, vec![0; 8], 1, 0).unwrap();
+        (
+            Self {
+                stream: None,
+                out: Output {
+                    feed,
+                    clock,
+                    last: 0,
+                    progress: Instant::now(),
+                },
+                rate,
+                channels: 2,
+                description: String::new(),
+                name: String::new(),
+            },
+            render,
+        )
+    }
+
     pub(crate) fn open(
         device: cpal::Device,
         entry: u32,
@@ -219,7 +225,7 @@ impl Endpoint {
         let description =
             format!("{rate} Hz {channels} ch F32 | {name} ({actual_id}) | period {period}");
         Ok(Self {
-            stream,
+            stream: Some(stream),
             out,
             rate,
             channels,

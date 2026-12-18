@@ -17,7 +17,80 @@ impl PartialEq for Format {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pcm {
+    pub rate: u32,
+    pub channels: u16,
+    pub valid: u16,
+    pub source_bytes: usize,
+}
+
+impl Pcm {
+    // Symphonia delivers little-endian samples with valid bits left aligned.
+    pub fn pack(self, input: &[u8], storage: u16) -> std::io::Result<Vec<u8>> {
+        if !(storage == self.valid || (self.valid == 24 && storage == 32))
+            || !input
+                .len()
+                .is_multiple_of(self.source_bytes * usize::from(self.channels))
+        {
+            return Err(std::io::Error::other(
+                "Inexact PCM container or partial frame",
+            ));
+        }
+        let width = usize::from(storage / 8);
+        let valid = usize::from(self.valid / 8);
+        let mut output = Vec::with_capacity(input.len() / self.source_bytes * width);
+        for sample in input.chunks_exact(self.source_bytes) {
+            let (low, high) = sample.split_at(self.source_bytes - valid);
+            if low.iter().any(|&v| v != 0) {
+                return Err(std::io::Error::other(
+                    "Nonzero bits below declared PCM precision",
+                ));
+            }
+            if width > valid {
+                output.push(0);
+            }
+            output.extend_from_slice(high);
+        }
+        Ok(output)
+    }
+}
+
 impl Format {
+    pub(super) fn strict_pcm(&self) -> std::io::Result<Pcm> {
+        use symphonia::core::audio::Position;
+        let channels = self.channels.count();
+        let valid = self.valid_bits.unwrap_or(0);
+        if !matches!(
+            self.storage,
+            SampleFormat::S16 | SampleFormat::S24 | SampleFormat::S32
+        ) || !matches!(valid, 16 | 24 | 32)
+            || valid > self.sample_width() as u32 * 8
+        {
+            return Err(std::io::Error::other(
+                "Need signed PCM with 16, 24 or 32 known valid bits",
+            ));
+        }
+        if !(8000..=384000).contains(&self.rate) {
+            return Err(std::io::Error::other("Unsupported PCM sample rate"));
+        }
+        if !(1..=2).contains(&channels)
+            || !matches!(&self.channels, Channels::Positioned(p)
+            if (channels == 1 && *p == Position::FRONT_CENTER)
+                || (channels == 2 && Some(*p) == Position::from_wave_channel_count(2)))
+        {
+            return Err(std::io::Error::other(
+                "Need center mono or ordered front left/right stereo",
+            ));
+        }
+        Ok(Pcm {
+            rate: self.rate,
+            channels: channels as u16,
+            valid: valid as u16,
+            source_bytes: self.sample_width(),
+        })
+    }
+
     pub fn sample_width(&self) -> usize {
         use SampleFormat::*;
         match self.storage {
